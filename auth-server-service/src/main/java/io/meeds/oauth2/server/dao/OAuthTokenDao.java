@@ -23,8 +23,10 @@ import java.util.List;
 import java.util.Optional;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import io.meeds.oauth2.server.entity.OAuthTokenEntity;
 
@@ -82,5 +84,64 @@ public interface OAuthTokenDao extends JpaRepository<OAuthTokenEntity, String> {
   List<OAuthTokenEntity> findExpiredTokens(
                                            @Param("dateNow")
                                            Instant now);
+
+  /**
+   * Updates the row of an authorization, in one statement and one
+   * transaction, and only if the row exists. Every column of the entity is
+   * written, as a save of the entity does, the columns left empty included.
+   *
+   * @param entity the authorization to write, which {@code id} designates
+   * @return the number of rows updated: 1, or 0 when there is no such row
+   */
+  @Transactional
+  @Modifying
+  @Query("""
+      UPDATE OAuthToken t SET
+      t.registeredClientId = :#{#entity.registeredClientId},
+      t.principalName = :#{#entity.principalName},
+      t.authorizationGrantType = :#{#entity.authorizationGrantType},
+      t.authorizedScopes = :#{#entity.authorizedScopes},
+      t.attributes = :#{#entity.attributes},
+      t.state = :#{#entity.state},
+      t.stateHash = :#{#entity.stateHash},
+      t.authorizationCodeValue = :#{#entity.authorizationCodeValue},
+      t.authorizationCodeHash = :#{#entity.authorizationCodeHash},
+      t.authorizationCodeIssuedAt = :#{#entity.authorizationCodeIssuedAt},
+      t.authorizationCodeExpiresAt = :#{#entity.authorizationCodeExpiresAt},
+      t.authorizationCodeMetadata = :#{#entity.authorizationCodeMetadata},
+      t.accessTokenValue = :#{#entity.accessTokenValue},
+      t.accessTokenHash = :#{#entity.accessTokenHash},
+      t.accessTokenIssuedAt = :#{#entity.accessTokenIssuedAt},
+      t.accessTokenExpiresAt = :#{#entity.accessTokenExpiresAt},
+      t.accessTokenType = :#{#entity.accessTokenType},
+      t.accessTokenScopes = :#{#entity.accessTokenScopes},
+      t.accessTokenMetadata = :#{#entity.accessTokenMetadata},
+      t.accessTokenClaims = :#{#entity.accessTokenClaims},
+      t.refreshTokenValue = :#{#entity.refreshTokenValue},
+      t.refreshTokenHash = :#{#entity.refreshTokenHash},
+      t.refreshTokenIssuedAt = :#{#entity.refreshTokenIssuedAt},
+      t.refreshTokenExpiresAt = :#{#entity.refreshTokenExpiresAt},
+      t.refreshTokenMetadata = :#{#entity.refreshTokenMetadata},
+      t.oidcIdTokenValue = :#{#entity.oidcIdTokenValue},
+      t.oidcIdTokenHash = :#{#entity.oidcIdTokenHash},
+      t.oidcIdTokenIssuedAt = :#{#entity.oidcIdTokenIssuedAt},
+      t.oidcIdTokenExpiresAt = :#{#entity.oidcIdTokenExpiresAt},
+      t.oidcIdTokenMetadata = :#{#entity.oidcIdTokenMetadata},
+      t.oidcIdTokenClaims = :#{#entity.oidcIdTokenClaims},
+      t.userCodeValue = :#{#entity.userCodeValue},
+      t.userCodeHash = :#{#entity.userCodeHash},
+      t.userCodeIssuedAt = :#{#entity.userCodeIssuedAt},
+      t.userCodeExpiresAt = :#{#entity.userCodeExpiresAt},
+      t.userCodeMetadata = :#{#entity.userCodeMetadata},
+      t.deviceCodeValue = :#{#entity.deviceCodeValue},
+      t.deviceCodeHash = :#{#entity.deviceCodeHash},
+      t.deviceCodeIssuedAt = :#{#entity.deviceCodeIssuedAt},
+      t.deviceCodeExpiresAt = :#{#entity.deviceCodeExpiresAt},
+      t.deviceCodeMetadata = :#{#entity.deviceCodeMetadata}
+      WHERE t.id = :#{#entity.id}
+      """)
+  int updateExisting(
+                     @Param("entity")
+                     OAuthTokenEntity entity);
 
 }

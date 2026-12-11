@@ -21,6 +21,7 @@ package io.meeds.oauth2.server.security;
 import static io.meeds.oauth2.server.configuration.OAuthSecurityConfiguration.CONSENT_URL;
 import static io.meeds.oauth2.server.configuration.OAuthSecurityConfiguration.LOGIN_URL;
 import static io.meeds.oauth2.server.configuration.OAuthSecurityConfiguration.REGISTER_URL;
+import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_USED;
 import static io.meeds.oauth2.server.util.Utils.OFFLINE_ACCESS_SCOPE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -28,6 +29,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertNotNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.springframework.http.HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
 import static org.springframework.http.HttpHeaders.CONTENT_TYPE;
@@ -54,15 +57,23 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
+import org.gatein.wci.ServletContainer;
+import org.gatein.wci.ServletContainerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.ApplicationContext;
 import org.springframework.http.HttpHeaders;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.GrantedAuthority;
@@ -72,26 +83,49 @@ import org.springframework.security.core.userdetails.User;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.oidc.OidcScopes;
+import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsent;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
 import org.springframework.security.oauth2.server.authorization.settings.OAuth2TokenFormat;
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
+import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import org.exoplatform.container.ExoContainerContext;
+import org.exoplatform.services.cache.CacheService;
+import org.exoplatform.services.listener.Event;
+import org.exoplatform.services.listener.Listener;
+import org.exoplatform.services.listener.ListenerService;
+import org.exoplatform.web.UserSessionGuard;
+
+import io.meeds.oauth2.server.dao.OAuthTokenDao;
 import io.meeds.oauth2.server.service.OAuthClientService;
 import io.meeds.oauth2.server.service.OAuthSettingService;
 import io.meeds.oauth2.server.service.OAuthTokenService;
 import io.meeds.oauth2.server.test.OAuthServiceIntegrationTestSupport;
+import io.meeds.oauth2.server.web.OAuthPortalPreAuthenticatedFilter;
+import io.meeds.oauth2.server.web.OAuthSessionRevocationFilter;
+import io.meeds.portal.security.model.SignInTime;
+import io.meeds.portal.security.util.SignInTimeUtils;
+import io.meeds.web.security.model.SessionRevocation;
+import io.meeds.web.security.storage.SessionRevocationStorage;
+
+import jakarta.servlet.Filter;
+import jakarta.servlet.http.Cookie;
 
 @AutoConfigureMockMvc
 @DisplayName("OAuth2 security integration suite")
@@ -196,7 +230,22 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
   private OAuth2AuthorizationConsentService authorizationConsentService;
 
   @Autowired
+  private OAuth2AuthorizationService        authorizationService;
+
+  @Autowired
+  private OAuthTokenDao                     tokenDao;
+
+  @Autowired
+  private ListenerService                   listenerService;
+
+  @Autowired
   private PasswordEncoder                   passwordEncoder;
+
+  @Autowired
+  private List<SecurityFilterChain>         securityFilterChains;
+
+  @Autowired
+  private ApplicationContext                applicationContext;
 
   @Autowired
   private MockMvc                           mvc;
@@ -817,6 +866,254 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
   }
 
   @Test
+  @DisplayName("A revoked authorization stays revoked and its refresh is refused as invalid_grant")
+  void aRevokedAuthorizationStaysRevokedOnRefresh() throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/refresh-revoked-" + UUID.randomUUID();
+    RegisteredClient client = RegisteredClient.withId("refresh-revoked-client-" + UUID.randomUUID())
+                                              .clientId("refresh-revoked-client-" + UUID.randomUUID())
+                                              .clientName("Refresh revoked client")
+                                              .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+                                              .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+                                              .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
+                                              .redirectUri(redirectUri)
+                                              .scope(OidcScopes.OPENID)
+                                              .scope(OFFLINE_ACCESS_SCOPE)
+                                              .clientSettings(ClientSettings.builder()
+                                                                            .requireProofKey(true)
+                                                                            .requireAuthorizationConsent(true)
+                                                                            .build())
+                                              .tokenSettings(TokenSettings.builder()
+                                                                          .accessTokenFormat(OAuth2TokenFormat.REFERENCE)
+                                                                          .accessTokenTimeToLive(Duration.ofMinutes(1))
+                                                                          .refreshTokenTimeToLive(Duration.ofHours(1))
+                                                                          .reuseRefreshTokens(false)
+                                                                          .build())
+                                              .build();
+    oAuthClientService.createClient(client);
+    grantConsent(client, USERNAME, OidcScopes.OPENID, OFFLINE_ACCESS_SCOPE);
+    String refreshToken = issueRefreshTokenWithTheCodeFlow(client, redirectUri);
+    String authorizationId = authorizationService.findByToken(refreshToken, OAuth2TokenType.REFRESH_TOKEN).getId();
+    assertThat(tokenDao.findById(authorizationId)).isPresent();
+
+    // Revokes the authorization the refresh grant looks up, once
+    AtomicBoolean revokeWhenRead = new AtomicBoolean(true);
+    listenerService.addListener(TOKEN_USED, new Listener<OAuth2Authorization, Object>() {
+      @Override
+      public void onEvent(Event<OAuth2Authorization, Object> event) {
+        if (revokeWhenRead.getAndSet(false)) {
+          authorizationService.remove(event.getSource());
+        }
+      }
+    });
+
+    mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                    .param(GRANT_TYPE_PARAM, AuthorizationGrantType.REFRESH_TOKEN.getValue())
+                                    .param(CLIENT_ID_PARAM, client.getClientId())
+                                    .param(REFRESH_TOKEN_PATH, refreshToken))
+       .andExpect(status().isBadRequest())
+       .andExpect(jsonPath(ERROR_PATH).value(OAuth2ErrorCodes.INVALID_GRANT))
+       .andExpect(jsonPath(ACCESS_TOKEN_PATH).doesNotExist());
+
+    assertThat(revokeWhenRead).isFalse();
+    assertThat(tokenDao.findById(authorizationId)).isEmpty();
+  }
+
+  @Test
+  @DisplayName("The revocation of the sessions is checked in the authorization server chain only, before the user is identified")
+  void revocationCheckPrecedesTheIdentificationOfTheUserInTheAuthorizationServerChain() {
+    SecurityFilterChain chain = securityFilterChains.stream()
+                                                    .filter(c -> c.matches(new MockHttpServletRequest("GET", AUTHORIZE_ENDPOINT)))
+                                                    .findFirst()
+                                                    .orElseThrow();
+    List<Filter> filters = chain.getFilters();
+    int revocationCheck = indexOf(filters, OAuthSessionRevocationFilter.class);
+    int identification = indexOf(filters, OAuthPortalPreAuthenticatedFilter.class);
+
+    assertThat(revocationCheck).isNotNegative();
+    assertThat(revocationCheck).isLessThan(identification);
+    // A filter bean is registered by Spring Boot on every request of the webapp
+    assertThat(applicationContext.getBeansOfType(OAuthSessionRevocationFilter.class)).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "GET", "POST" })
+  @DisplayName("A sign-in made before the revocation of its user's sessions is ended at the authorization endpoint and the browser is sent to the login page, whether it asks for a code or consents to one")
+  void authorizationEndpointRefusesASessionSignedInBeforeTheRevocation(String method) throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/revoked-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("revoked-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    String username = "revoked-" + UUID.randomUUID();
+    long revokedAt = revokeTheSessionsOf(username);
+    MockHttpSession session = sessionSignedInAt(username, revokedAt - 1000);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest(method, client, redirectUri).with(remoteUser(username))
+                                                                                      .session(session))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(LOGIN_URL)))
+                            .andReturn();
+
+      assertThat(session.isInvalid()).isTrue();
+      assertThat(result.getResponse().getHeader(HttpHeaders.LOCATION)).doesNotContain("code=");
+      assertThat(result.getResponse().getCookies()).anyMatch(cookie -> cookie.getMaxAge() == 0);
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  @DisplayName("A sign-in made after the revocation of its user's sessions, or of a user with no revocation, gets its authorization code")
+  void authorizationEndpointServesASessionSignedInAfterTheRevocationOrWithNone(boolean revoked) throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/served-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("served-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    grantConsent(client, USERNAME, OidcScopes.OPENID);
+    long signedInAt = revoked ? revokeTheSessionsOf(USERNAME) + 1000 : System.currentTimeMillis() - 1000;
+    MockHttpSession session = sessionSignedInAt(USERNAME, signedInAt);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(oauthUser())
+                                                                                     .with(remoteUser(USERNAME))
+                                                                                     .session(session))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(redirectUri)))
+                            .andReturn();
+
+      assertThat(queryParams(result.getResponse().getHeader(HttpHeaders.LOCATION))).containsKey("code");
+      assertThat(session.isInvalid()).isFalse();
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  @Test
+  @DisplayName("A sign-in with no session of its own, from a single sign-on whose sign-in is not remembered, is refused at the authorization endpoint while its user's sessions are revoked, and the browser is sent to the login page")
+  void authorizationEndpointRefusesAnUnrememberedSingleSignOnWithNoSessionWhileTheSessionsAreRevoked() throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/sessionless-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("sessionless-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    String username = "sessionless-" + UUID.randomUUID();
+    revokeTheSessionsOf(username);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(remoteUser(username))
+                                                                                     .cookie(new Cookie(UserSessionGuard.SINGLE_SIGN_ON_COOKIE,
+                                                                                                        "single-sign-on-" + UUID.randomUUID())))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(LOGIN_URL)))
+                            .andReturn();
+
+      assertThat(result.getResponse().getHeader(HttpHeaders.LOCATION)).doesNotContain("code=");
+      assertThat(result.getResponse().getCookies()).anyMatch(cookie -> cookie.getMaxAge() == 0);
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  @Test
+  @DisplayName("A sign-in with no session of its own and no single sign-on the container resolved counts as made now: it gets its authorization code while its user's sessions are revoked")
+  void authorizationEndpointServesASignInMadeNowWithNoSessionWhileTheSessionsAreRevoked() throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/sessionless-now-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("sessionless-now-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    grantConsent(client, USERNAME, OidcScopes.OPENID);
+    revokeTheSessionsOf(USERNAME);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(oauthUser())
+                                                                                     .with(remoteUser(USERNAME)))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(redirectUri)))
+                            .andReturn();
+
+      assertThat(queryParams(result.getResponse().getHeader(HttpHeaders.LOCATION))).containsKey("code");
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  @Test
+  @DisplayName("A sign-in with no session of its own gets its authorization code when its user's sessions are not revoked")
+  void authorizationEndpointServesASignInWithNoSessionWhenTheSessionsAreNotRevoked() throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/sessionless-served-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("sessionless-served-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    grantConsent(client, USERNAME, OidcScopes.OPENID);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(oauthUser())
+                                                                                     .with(remoteUser(USERNAME)))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(redirectUri)))
+                            .andReturn();
+
+      assertThat(queryParams(result.getResponse().getHeader(HttpHeaders.LOCATION))).containsKey("code");
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  /**
+   * The id of the session a change kept counts only while a session of that id
+   * is alive on the node. The served case, a live session of that id in another
+   * webapp, is pinned in OAuthSessionRevocationFilterTest: the authenticated
+   * request of this suite ({@link #oauthUser()}) is saved in a session of its
+   * own, which a request with no session of its own does not have.
+   */
+  @Test
+  @DisplayName("A sign-in with no session of its own, whose requested id is the one the change kept, is refused at the authorization endpoint when no session of that id is alive on the node, and the browser is sent to the login page")
+  void authorizationEndpointRefusesTheKeptIdOfASignInWithNoSessionWhenNoSessionOfThatIdIsAlive() throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/kept-id-ended-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("kept-id-ended-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    String username = "kept-id-ended-" + UUID.randomUUID();
+    String keptSessionId = "kept-session-" + UUID.randomUUID();
+    String singleSignOnId = "single-sign-on-" + UUID.randomUUID();
+    long revokedAt = revokeTheSessionsOf(username, keptSessionId);
+    rememberTheSingleSignOn(singleSignOnId, username, revokedAt - 1000);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(remoteUser(username))
+                                                                                     .with(requestedSessionId(keptSessionId))
+                                                                                     .cookie(new Cookie(UserSessionGuard.SINGLE_SIGN_ON_COOKIE,
+                                                                                                        singleSignOnId)))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(LOGIN_URL)))
+                            .andReturn();
+
+      assertThat(result.getResponse().getHeader(HttpHeaders.LOCATION)).doesNotContain("code=");
+      assertThat(result.getResponse().getCookies()).anyMatch(cookie -> cookie.getMaxAge() == 0);
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  @Test
+  @DisplayName("The token endpoint is not subject to the revocation of the sessions: a client calling it is served whatever the session it carries")
+  void tokenEndpointIgnoresTheRevocationOfTheSessions() throws Exception {
+    RegisteredClient client = confidentialOpaqueClient("revoked-session-client-" + UUID.randomUUID(), CLIENT_SECRET_VALUE);
+    registeredClientRepository.save(client);
+    long revokedAt = revokeTheSessionsOf(USERNAME);
+    MockHttpSession session = sessionSignedInAt(USERNAME, revokedAt - 1000);
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                      .header(AUTHORIZATION, basic(client.getClientId(), CLIENT_SECRET_VALUE))
+                                      .param(GRANT_TYPE_PARAM, AuthorizationGrantType.CLIENT_CREDENTIALS.getValue())
+                                      .param(SCOPE_PARAM, OidcScopes.OPENID)
+                                      .with(remoteUser(USERNAME))
+                                      .session(session))
+         .andExpect(status().isOk())
+         .andExpect(jsonPath(ACCESS_TOKEN_PATH).exists());
+
+      assertThat(session.isInvalid()).isFalse();
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  @Test
   @DisplayName("Confidential client can refresh access token with client secret")
   void confidentialClientCanRefreshAccessTokenWithClientSecret() throws Exception {
     String redirectUri = CLIENT_ORIGIN + "/callback/confidential-refresh-" + UUID.randomUUID();
@@ -938,6 +1235,44 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
                                     .param(CLIENT_ID_PARAM, client.getClientId())
                                     .param(REFRESH_TOKEN_PATH, "dummy-refresh-token-" + UUID.randomUUID()))
        .andExpect(status().is3xxRedirection());
+  }
+
+  private String issueRefreshTokenWithTheCodeFlow(RegisteredClient client, String redirectUri) throws Exception {
+    MockHttpSession session = new MockHttpSession();
+    MvcResult consentRedirectResult = mvc.perform(get(AUTHORIZE_ENDPOINT).session(session)
+                                                                         .with(oauthUser())
+                                                                         .queryParam(RESPONSE_TYPE_PARAM, "code")
+                                                                         .queryParam(CLIENT_ID_PARAM, client.getClientId())
+                                                                         .queryParam(REDIRECT_URI_PARAM, redirectUri)
+                                                                         .queryParam(SCOPE_PARAM, OPENID_AND_OFFLINE_ACCESS_PARAM)
+                                                                         .queryParam(STATE_PARAM, getRandomState())
+                                                                         .queryParam(CODE_CHALLENGE_PARAM, s256(CODE_VERIFIER))
+                                                                         .queryParam(CODE_CHALLENGE_METHOD_PARAM, "S256"))
+                                         .andExpect(status().is3xxRedirection())
+                                         .andExpect(header().string(HttpHeaders.LOCATION, containsString(CONSENT_URL)))
+                                         .andReturn();
+    String consentState = queryParams(consentRedirectResult.getResponse().getHeader(HttpHeaders.LOCATION)).get(STATE_PARAM);
+    MvcResult authorizeResult = mvc.perform(post(AUTHORIZE_ENDPOINT).session(session)
+                                                                    .with(oauthUser())
+                                                                    .contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                                                    .param(CLIENT_ID_PARAM, client.getClientId())
+                                                                    .param(STATE_PARAM, consentState)
+                                                                    .param(SCOPE_PARAM, OidcScopes.OPENID)
+                                                                    .param(SCOPE_PARAM, OFFLINE_ACCESS_SCOPE))
+                                   .andExpect(status().is3xxRedirection())
+                                   .andReturn();
+    String code = queryParams(authorizeResult.getResponse().getHeader(HttpHeaders.LOCATION)).get("code");
+    MvcResult tokenResult = mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                                            .param(GRANT_TYPE_PARAM,
+                                                                   AuthorizationGrantType.AUTHORIZATION_CODE.getValue())
+                                                            .param("code", code)
+                                                            .param(REDIRECT_URI_PARAM, redirectUri)
+                                                            .param(CLIENT_ID_PARAM, client.getClientId())
+                                                            .param(CODE_VERIFIER_PARAM, CODE_VERIFIER))
+                               .andExpect(status().isOk())
+                               .andExpect(jsonPath("$.refresh_token").exists())
+                               .andReturn();
+    return objectMapper.readTree(tokenResult.getResponse().getContentAsString()).path(REFRESH_TOKEN_PATH).asString();
   }
 
   private String s256(String verifier) throws Exception { // NOSONAR
@@ -1081,6 +1416,94 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
 
   private String getRandomState() {
     return "state-" + UUID.randomUUID();
+  }
+
+  private MockHttpServletRequestBuilder authorizationRequest(String method,
+                                                             RegisteredClient client,
+                                                             String redirectUri) throws Exception { // NOSONAR
+    // The authorization request of a GET is its query, the consent of a POST is its form
+    MockHttpServletRequestBuilder request = "POST".equals(method) ? post(AUTHORIZE_ENDPOINT) : get(AUTHORIZE_ENDPOINT);
+    Map<String, String> parameters = Map.of(RESPONSE_TYPE_PARAM, "code",
+                                            CLIENT_ID_PARAM, client.getClientId(),
+                                            REDIRECT_URI_PARAM, redirectUri,
+                                            SCOPE_PARAM, OidcScopes.OPENID,
+                                            STATE_PARAM, getRandomState(),
+                                            CODE_CHALLENGE_PARAM, s256(CODE_VERIFIER),
+                                            CODE_CHALLENGE_METHOD_PARAM, "S256");
+    parameters.forEach("POST".equals(method) ? request::param : request::queryParam);
+    return request;
+  }
+
+  /**
+   * The user the container identified for the browser, from its sign-in
+   */
+  private RequestPostProcessor remoteUser(String username) {
+    return request -> {
+      request.setRemoteUser(username);
+      return request;
+    };
+  }
+
+  private MockHttpSession sessionSignedInAt(String login, long signInTime) {
+    MockHttpSession session = new MockHttpSession();
+    SignInTimeUtils.recordSignIn(session, login, signInTime);
+    return session;
+  }
+
+  private long revokeTheSessionsOf(String username) {
+    return revokeTheSessionsOf(username, null);
+  }
+
+  /**
+   * @param keptSessionId the id of the session the change kept, null when none
+   */
+  private long revokeTheSessionsOf(String username, String keptSessionId) {
+    long revokedAt = System.currentTimeMillis();
+    new SessionRevocationStorage(ExoContainerContext.getService(CacheService.class)).saveUserRevocation(username,
+                                                                                                        new SessionRevocation(revokedAt,
+                                                                                                                              keptSessionId == null ? null
+                                                                                                                                                    : SessionRevocationStorage.hashSessionId(keptSessionId)));
+    return revokedAt;
+  }
+
+  private void rememberTheSingleSignOn(String singleSignOnId, String username, long signInTime) {
+    new SessionRevocationStorage(ExoContainerContext.getService(CacheService.class)).saveSingleSignOnSignIn(SessionRevocationStorage.hashSingleSignOnId(singleSignOnId),
+                                                                                                            new SignInTime(username,
+                                                                                                                           signInTime));
+  }
+
+  /**
+   * The session id the browser requests, when the request carries no session
+   */
+  private RequestPostProcessor requestedSessionId(String sessionId) {
+    return request -> {
+      request.setRequestedSessionId(sessionId);
+      return request;
+    };
+  }
+
+  private void forgetTheRevocations() {
+    CacheService cacheService = ExoContainerContext.getService(CacheService.class);
+    cacheService.getCacheInstance(SessionRevocationStorage.USERS_CACHE_NAME).clearCache();
+    cacheService.getCacheInstance(SessionRevocationStorage.SINGLE_SIGN_ONS_CACHE_NAME).clearCache();
+  }
+
+  /**
+   * The browser has no other session than the one of the request on the node
+   */
+  private MockedStatic<ServletContainerFactory> noOtherSessionOfTheBrowser() {
+    MockedStatic<ServletContainerFactory> factory = mockStatic(ServletContainerFactory.class);
+    factory.when(ServletContainerFactory::getServletContainer).thenReturn(mock(ServletContainer.class));
+    return factory;
+  }
+
+  private int indexOf(List<Filter> filters, Class<? extends Filter> type) {
+    for (int i = 0; i < filters.size(); i++) {
+      if (type.isInstance(filters.get(i))) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private RequestPostProcessor oauthUser() {

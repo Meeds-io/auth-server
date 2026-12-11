@@ -29,6 +29,9 @@ import java.util.Optional;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.endpoint.OAuth2ParameterNames;
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
@@ -62,21 +65,46 @@ public class OAuthTokenCachedStorage {
 
   private String             hmacKey;
 
+  /**
+   * Saves an authorization: inserts it when it is new, updates it otherwise.
+   * An authorization that carries a refresh token is only ever updated, in
+   * one statement that writes nothing when the authorization does not exist: a
+   * new authorization (authorization request, client credentials, device
+   * authorization) carries none, the authorization code or device code grant
+   * adds it to the row they found. A deleted or revoked authorization is never
+   * written again: its save is refused.
+   *
+   * @param authorization {@link OAuth2Authorization} to save
+   * @throws OAuth2AuthenticationException with the {@code invalid_grant} error
+   *           when the authorization carries a refresh token and does not
+   *           exist
+   */
   @CacheEvict(cacheNames = CACHE_NAME, allEntries = true)
   public void save(OAuth2Authorization authorization) { // NOSONAR
     OAuthTokenEntity existingEntity = dao.findById(authorization.getId())
                                          .orElse(null);
     OAuthTokenEntity entityToSave = toEntity(authorization, getHmacKey());
-
-    OAuthTokenEntity savedEntity = dao.save(entityToSave);
-    if (existingEntity == null) {
-      listenerService.broadcast(TOKEN_CREATED,
-                                null,
-                                EntityMapper.toObject(savedEntity));
-    } else {
+    if (authorization.getRefreshToken() != null) {
+      if (existingEntity == null || dao.updateExisting(entityToSave) != 1) {
+        log.debug("Refused to save the authorization {}, which does not exist", authorization.getId());
+        throw new OAuth2AuthenticationException(new OAuth2Error(OAuth2ErrorCodes.INVALID_GRANT,
+                                                                "The authorization is no longer valid",
+                                                                null));
+      }
       listenerService.broadcast(TOKEN_UPDATED,
                                 EntityMapper.toObject(existingEntity),
-                                EntityMapper.toObject(savedEntity));
+                                EntityMapper.toObject(entityToSave));
+    } else {
+      OAuthTokenEntity savedEntity = dao.save(entityToSave);
+      if (existingEntity == null) {
+        listenerService.broadcast(TOKEN_CREATED,
+                                  null,
+                                  EntityMapper.toObject(savedEntity));
+      } else {
+        listenerService.broadcast(TOKEN_UPDATED,
+                                  EntityMapper.toObject(existingEntity),
+                                  EntityMapper.toObject(savedEntity));
+      }
     }
   }
 

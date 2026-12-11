@@ -66,6 +66,7 @@ import org.springframework.security.web.context.DelegatingSecurityContextReposit
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.security.web.context.RequestAttributeSecurityContextRepository;
 import org.springframework.security.web.context.SecurityContextRepository;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -89,6 +90,7 @@ import io.meeds.oauth2.server.service.OAuthSettingService;
 import io.meeds.oauth2.server.util.Utils;
 import io.meeds.oauth2.server.web.OAuthCorsConfigurationSource;
 import io.meeds.oauth2.server.web.OAuthPortalPreAuthenticatedFilter;
+import io.meeds.oauth2.server.web.OAuthSessionRevocationFilter;
 
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
@@ -114,6 +116,7 @@ public class OAuthSecurityConfiguration {
                                                              OAuthSettingService oAuthSettingService,
                                                              OAuthPortalAuthenticationProvider portalAuthenticationProvider,
                                                              OAuthPortalPreAuthenticatedFilter portalPreAuthenticatedFilter,
+                                                             AuthorizationServerSettings authorizationServerSettings,
                                                              OAuthDcrHttpAuthenticationConverter oAuthDcrHttpAuthenticationConverter,
                                                              OAuthAuthorizationRequestConverter oAuthAuthorizationRequestConverter,
                                                              OAuthRefreshTokenPublicAuthenticationProvider oAuthRefreshTokenPublicAuthenticationProvider,
@@ -133,6 +136,9 @@ public class OAuthSecurityConfiguration {
                .csrf(CsrfConfigurer::disable)
                .cors(withDefaults())
                .addFilterBefore(portalPreAuthenticatedFilter, AbstractPreAuthenticatedProcessingFilter.class)
+               .addFilterBefore(new OAuthSessionRevocationFilter(PathPatternRequestMatcher.withDefaults()
+                                                                                          .matcher(authorizationServerSettings.getAuthorizationEndpoint())),
+                                OAuthPortalPreAuthenticatedFilter.class)
                .authenticationProvider(portalAuthenticationProvider)
                .with(authorizationServer,
                      a -> a.tokenGenerator(tokenGenerator)
