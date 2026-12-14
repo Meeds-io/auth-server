@@ -71,8 +71,8 @@ public class OAuthTokenCachedStorage {
    * one statement that writes nothing when the authorization does not exist: a
    * new authorization (authorization request, client credentials, device
    * authorization) carries none, the authorization code or device code grant
-   * adds it to the row they found. A deleted or revoked authorization is never
-   * written again: its save is refused.
+   * adds it to the row they found. A deleted or revoked authorization that
+   * carries a refresh token is never written again: its save is refused.
    *
    * @param authorization {@link OAuth2Authorization} to save
    * @throws OAuth2AuthenticationException with the {@code invalid_grant} error

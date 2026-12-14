@@ -27,11 +27,13 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.withSettings;
 import static org.mockito.Mockito.when;
 
@@ -50,6 +52,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -75,6 +78,7 @@ import org.exoplatform.services.security.StateKey;
 import org.exoplatform.web.CacheUserProfileFilter;
 import org.exoplatform.web.UserSessionGuard;
 
+import io.meeds.oauth2.server.service.OAuthConsentService;
 import io.meeds.portal.security.util.SignInTimeUtils;
 import io.meeds.web.security.model.SessionRevocation;
 import io.meeds.web.security.model.SingleSignOnSignIn;
@@ -93,7 +97,7 @@ import jakarta.servlet.http.HttpSession;
 @DisplayName("Revocation of an account's sessions at the authorization endpoint")
 class OAuthSessionRevocationFilterTest {
 
-  private static final long                     CHANGED_AT         = 5_000_000_000_000L;
+  private static final long                     CHANGED_AT         = 1_700_000_000_000L;
 
   private static final String                   AUTHORIZE          = "/oauth2/authorize";
 
@@ -114,6 +118,8 @@ class OAuthSessionRevocationFilterTest {
   private ConversationRegistry                  conversationRegistry;
 
   private UserHandler                           userHandler;
+
+  private OAuthConsentService                   consentService;
 
   private CacheService                          cacheService;
 
@@ -152,12 +158,14 @@ class OAuthSessionRevocationFilterTest {
     servletContainerFactory = mockStatic(ServletContainerFactory.class);
     servletContainerFactory.when(ServletContainerFactory::getServletContainer).thenReturn(servletContainer);
     userHandler = mock(UserHandler.class);
+    consentService = mock(OAuthConsentService.class);
     filter = filterOver(mock(OrganizationService.class));
   }
 
   private OAuthSessionRevocationFilter filterOver(OrganizationService organizationService) {
     when(organizationService.getUserHandler()).thenReturn(userHandler);
     return new OAuthSessionRevocationFilter(PathPatternRequestMatcher.withDefaults().matcher(AUTHORIZE),
+                                            consentService,
                                             conversationRegistry,
                                             cacheService,
                                             organizationService);
@@ -194,6 +202,8 @@ class OAuthSessionRevocationFilterTest {
     assertTrue(session.isInvalid());
     verify(conversationRegistry).unregister(any(StateKey.class), eq(false));
     verify(chain).doFilter(request, response);
+    // The chain served an anonymous request: it stored no authorization of the user
+    verifyNoInteractions(consentService);
     assertNull(remoteUserOnTheChain.get());
     assertNull(sessionOnTheChain.get());
     assertNull(authenticationOnTheChain.get());
@@ -261,6 +271,162 @@ class OAuthSessionRevocationFilterTest {
 
     assertTrue(session.isInvalid());
     verifyNoInteractions(userHandler);
+  }
+
+  /**
+   * The decision is taken a second time once the chain has answered: the
+   * authorizations of an account whose sign-in the decision refuses by then
+   * are deleted, and the request is served as it is.
+   */
+  @Test
+  @DisplayName("The authorizations of an account whose sessions are revoked once the chain has answered are deleted, and the request is served as it is")
+  void authorizationsAreDeletedWhenTheSessionsAreRevokedOnceTheChainHasAnswered() throws Exception {
+    MockHttpSession session = sessionSignedInAt("john", CHANGED_AT - 1);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    doAnswer(invocation -> {
+      revoke("john");
+      return null;
+    }).when(chain).doFilter(request, response);
+
+    filter.doFilter(request, response, chain);
+
+    InOrder inOrder = inOrder(chain, consentService);
+    inOrder.verify(chain).doFilter(request, response);
+    inOrder.verify(consentService).deleteConsentsByUser("john");
+    verifyNoMoreInteractions(consentService);
+    // The request is served: nothing of it is ended
+    assertFalse(session.isInvalid());
+    assertEquals("john", request.getRemoteUser());
+    assertEquals(0, response.getCookies().length);
+  }
+
+  @Test
+  @DisplayName("The authorizations deleted after the chain are those of the login as stored, which the remote user may spell otherwise")
+  void authorizationsAreDeletedUnderTheStoredLogin() throws Exception {
+    MockHttpSession session = sessionSignedInAt("john", CHANGED_AT - 1);
+    ConversationState state = stateOf("John", "john");
+    when(conversationRegistry.getState(any(StateKey.class))).thenReturn(state);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "John", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    doAnswer(invocation -> {
+      revoke("john");
+      return null;
+    }).when(chain).doFilter(request, response);
+
+    filter.doFilter(request, response, chain);
+
+    verify(consentService).deleteConsentsByUser("john");
+    verifyNoMoreInteractions(consentService);
+  }
+
+  @Test
+  @DisplayName("No authorization is deleted when the sessions are not revoked once the chain has answered")
+  void noAuthorizationIsDeletedWhenTheSessionsAreNotRevokedOnceTheChainHasAnswered() throws Exception {
+    MockHttpSession session = sessionSignedInAt("john", CHANGED_AT - 1);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+
+    filter.doFilter(request, response, chain);
+
+    assertServedAsItIs(request, response, session);
+  }
+
+  @Test
+  @DisplayName("No authorization is deleted when the sessions revoked once the chain has answered are another user's")
+  void noAuthorizationIsDeletedWhenTheRevokedSessionsAreAnotherUsers() throws Exception {
+    MockHttpSession session = sessionSignedInAt("john", CHANGED_AT - 1);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    doAnswer(invocation -> {
+      revoke("mary");
+      return null;
+    }).when(chain).doFilter(request, response);
+
+    filter.doFilter(request, response, chain);
+
+    assertServedAsItIs(request, response, session);
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = UserSessionGuard.UNRESOLVED_SINGLE_SIGN_ON)
+  @DisplayName("The authorizations of an account are deleted when a revocation of its sessions is stored while the chain answers a sign-in with no session of its own and no single sign-on the container resolved")
+  void authorizationsAreDeletedWhenARevocationIsStoredDuringTheRequestOfASignInWithNoSession(String singleSignOnCookieValue) throws Exception {
+    MockHttpServletRequest request = containerSignInWithNoSession(singleSignOnCookieValue);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    storeARevocationDuringTheChain("john", request, response);
+
+    filter.doFilter(request, response, chain);
+
+    verify(consentService).deleteConsentsByUser("john");
+    verifyNoMoreInteractions(consentService);
+    assertEquals("john", request.getRemoteUser());
+    assertNull(request.getSession(false));
+    assertEquals(0, response.getCookies().length);
+    // The decision on the request alone dates that sign-in after the revocation
+    assertFalse(UserSessionGuard.isSignInRevoked(request, "john", cacheService));
+  }
+
+  @Test
+  @DisplayName("The authorizations deleted when a revocation is stored during the request of a sign-in with no session of its own are those of the login as stored")
+  void authorizationsAreDeletedUnderTheStoredLoginWhenARevocationIsStoredDuringTheRequest() throws Exception {
+    User user = userStoredAs("john");
+    when(userHandler.findUserByName("John", UserStatus.ANY)).thenReturn(user);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "John", null);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    storeARevocationDuringTheChain("john", request, response);
+
+    filter.doFilter(request, response, chain);
+
+    verify(consentService).deleteConsentsByUser("john");
+    verifyNoMoreInteractions(consentService);
+  }
+
+  @Test
+  @DisplayName("The authorizations of an account are deleted when a revocation of its sessions that keeps the session of the request is stored while the chain answers")
+  void authorizationsAreDeletedWhenARevocationKeepingTheSessionOfTheRequestIsStoredDuringTheRequest() throws Exception {
+    MockHttpSession session = sessionSignedInAt(BROWSER_SESSION_ID, "john", System.currentTimeMillis() - 60_000L);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    storeARevocationDuringTheChain("john", BROWSER_SESSION_ID, request, response);
+
+    filter.doFilter(request, response, chain);
+
+    verify(consentService).deleteConsentsByUser("john");
+    verifyNoMoreInteractions(consentService);
+    // The session is the kept one: it is served as it is
+    assertFalse(session.isInvalid());
+    assertEquals("john", request.getRemoteUser());
+    assertEquals(0, response.getCookies().length);
+    assertFalse(UserSessionGuard.isSignInRevoked(request, "john", cacheService));
+  }
+
+  @Test
+  @DisplayName("No authorization is deleted when a revocation of another user's sessions is stored during the request of a sign-in with no session of its own")
+  void noAuthorizationIsDeletedWhenTheRevocationStoredDuringTheRequestIsAnotherUsers() throws Exception {
+    MockHttpServletRequest request = containerSignInWithNoSession(null);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    storeARevocationDuringTheChain("mary", request, response);
+
+    filter.doFilter(request, response, chain);
+
+    verify(chain).doFilter(request, response);
+    verifyNoInteractions(consentService);
+  }
+
+  @Test
+  @DisplayName("No authorization is deleted when the revocation held is dated before the request and the sign-in follows it")
+  void noAuthorizationIsDeletedWhenTheRevocationHeldIsDatedBeforeTheRequestAndTheSignInFollowsIt() throws Exception {
+    long now = System.currentTimeMillis();
+    usersCache.put("john", new SessionRevocation(now - 60_000L, null));
+    MockHttpSession session = sessionSignedInAt("john", now - 30_000L);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+
+    filter.doFilter(request, response, chain);
+
+    assertServedAsItIs(request, response, session);
   }
 
   @Test
@@ -361,6 +527,7 @@ class OAuthSessionRevocationFilterTest {
     verify(chain).doFilter(blankRemoteUser, response);
     verify(chain).doFilter(noRemoteUserNoSession, response);
     verifyNoInteractions(conversationRegistry);
+    verifyNoInteractions(consentService);
     verify(servletContainer, never()).visit(any(ServletContainerVisitor.class));
     assertEquals(0, response.getCookies().length);
   }
@@ -393,13 +560,10 @@ class OAuthSessionRevocationFilterTest {
   @ParameterizedTest
   @NullSource
   @ValueSource(strings = UserSessionGuard.UNRESOLVED_SINGLE_SIGN_ON)
-  @DisplayName("A sign-in with no session of its own and no single sign-on the container resolved counts as made now: it is served while a revocation is held")
+  @DisplayName("A sign-in with no session of its own and no single sign-on the container resolved counts as made now: it is served while the revocation held predates it")
   void signInWithNoSessionAndNoResolvedSingleSignOnCountsAsMadeNow(String singleSignOnCookieValue) throws Exception {
-    revoke("john");
-    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", null);
-    if (singleSignOnCookieValue != null) {
-      request.setCookies(new Cookie(UserSessionGuard.SINGLE_SIGN_ON_COOKIE, singleSignOnCookieValue));
-    }
+    usersCache.put("john", new SessionRevocation(System.currentTimeMillis() - 60_000L, null));
+    MockHttpServletRequest request = containerSignInWithNoSession(singleSignOnCookieValue);
     MockHttpServletResponse response = new MockHttpServletResponse();
 
     filter.doFilter(request, response, chain);
@@ -408,7 +572,30 @@ class OAuthSessionRevocationFilterTest {
     assertNull(request.getSession(false));
     verify(chain).doFilter(request, response);
     verifyNoInteractions(conversationRegistry);
+    verifyNoInteractions(consentService);
     assertEquals(0, response.getCookies().length);
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = UserSessionGuard.UNRESOLVED_SINGLE_SIGN_ON)
+  @DisplayName("A sign-in with no session of its own and no single sign-on the container resolved is refused while the revocation held is dated after it: it is ended and the request goes on signed out")
+  void signInWithNoSessionAndNoResolvedSingleSignOnIsRefusedWhenTheRevocationHeldIsDatedAfterIt(String singleSignOnCookieValue) throws Exception {
+    usersCache.put("john", new SessionRevocation(System.currentTimeMillis() + 60_000L, null));
+    MockHttpServletRequest request = containerSignInWithNoSession(singleSignOnCookieValue);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+
+    filter.doFilter(request, response, chain);
+
+    assertSignInEnded(request, response);
+  }
+
+  private static MockHttpServletRequest containerSignInWithNoSession(String singleSignOnCookieValue) {
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", null);
+    if (singleSignOnCookieValue != null) {
+      request.setCookies(new Cookie(UserSessionGuard.SINGLE_SIGN_ON_COOKIE, singleSignOnCookieValue));
+    }
+    return request;
   }
 
   @Test
@@ -570,6 +757,7 @@ class OAuthSessionRevocationFilterTest {
     assertEquals(0, response.getCookies().length);
     assertEquals(200, response.getStatus());
     assertNull(response.getRedirectedUrl());
+    verifyNoInteractions(consentService);
     // The decision went through the lookup of a session of the requested id
     verify(servletContainer, atLeastOnce()).visit(any(ServletContainerVisitor.class));
   }
@@ -593,6 +781,7 @@ class OAuthSessionRevocationFilterTest {
     assertNull(request.getSession(false));
     verify(chain).doFilter(request, response);
     verifyNoInteractions(conversationRegistry);
+    verifyNoInteractions(consentService);
     Cookie[] cookies = response.getCookies();
     assertEquals(1, cookies.length);
     assertEquals(0, cookies[0].getMaxAge());
@@ -606,6 +795,7 @@ class OAuthSessionRevocationFilterTest {
     verify(chain).doFilter(request, response);
     verify(conversationRegistry, never()).unregister(any(StateKey.class), eq(false));
     assertEquals(0, response.getCookies().length);
+    verifyNoInteractions(consentService);
   }
 
   /**
@@ -617,6 +807,31 @@ class OAuthSessionRevocationFilterTest {
     when(webApp.getHttpSession(BROWSER_SESSION_ID)).thenReturn(webAppSession);
     webApps.add(webApp);
     return webAppSession;
+  }
+
+  /**
+   * The chain stores a revocation of the user's sessions, then lets the clock
+   * move on, as the portal does while a request is being served.
+   */
+  private void storeARevocationDuringTheChain(String username,
+                                              MockHttpServletRequest request,
+                                              MockHttpServletResponse response) throws Exception {
+    storeARevocationDuringTheChain(username, null, request, response);
+  }
+
+  /**
+   * The same revocation, keeping the session of that id
+   */
+  private void storeARevocationDuringTheChain(String username,
+                                              String keptSessionId,
+                                              MockHttpServletRequest request,
+                                              MockHttpServletResponse response) throws Exception {
+    String keptSessionHash = keptSessionId == null ? null : SessionRevocationStorage.hashSessionId(keptSessionId);
+    doAnswer(invocation -> {
+      usersCache.put(username, new SessionRevocation(System.currentTimeMillis(), keptSessionHash));
+      Thread.sleep(5);
+      return null;
+    }).when(chain).doFilter(request, response);
   }
 
   private void revoke(String username) {
@@ -653,7 +868,11 @@ class OAuthSessionRevocationFilterTest {
   }
 
   private static MockHttpSession sessionSignedInAt(String login, long signInTime) {
-    MockHttpSession session = new MockHttpSession();
+    return sessionSignedInAt(null, login, signInTime);
+  }
+
+  private static MockHttpSession sessionSignedInAt(String sessionId, String login, long signInTime) {
+    MockHttpSession session = new MockHttpSession(null, sessionId);
     SignInTimeUtils.recordSignIn(session, login, signInTime);
     return session;
   }

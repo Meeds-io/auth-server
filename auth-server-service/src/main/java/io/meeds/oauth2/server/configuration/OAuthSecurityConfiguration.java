@@ -86,6 +86,7 @@ import io.meeds.oauth2.server.security.OAuthDcrAuthenticationProvider;
 import io.meeds.oauth2.server.security.OAuthPortalAuthenticationProvider;
 import io.meeds.oauth2.server.service.OAuthAccessTokenCustomizerService;
 import io.meeds.oauth2.server.service.OAuthClientService;
+import io.meeds.oauth2.server.service.OAuthConsentService;
 import io.meeds.oauth2.server.service.OAuthSettingService;
 import io.meeds.oauth2.server.util.Utils;
 import io.meeds.oauth2.server.web.OAuthCorsConfigurationSource;
@@ -117,6 +118,7 @@ public class OAuthSecurityConfiguration {
                                                              OAuthPortalAuthenticationProvider portalAuthenticationProvider,
                                                              OAuthPortalPreAuthenticatedFilter portalPreAuthenticatedFilter,
                                                              AuthorizationServerSettings authorizationServerSettings,
+                                                             OAuthConsentService oAuthConsentService,
                                                              OAuthDcrHttpAuthenticationConverter oAuthDcrHttpAuthenticationConverter,
                                                              OAuthAuthorizationRequestConverter oAuthAuthorizationRequestConverter,
                                                              OAuthRefreshTokenPublicAuthenticationProvider oAuthRefreshTokenPublicAuthenticationProvider,
@@ -137,7 +139,8 @@ public class OAuthSecurityConfiguration {
                .cors(withDefaults())
                .addFilterBefore(portalPreAuthenticatedFilter, AbstractPreAuthenticatedProcessingFilter.class)
                .addFilterBefore(new OAuthSessionRevocationFilter(PathPatternRequestMatcher.withDefaults()
-                                                                                          .matcher(authorizationServerSettings.getAuthorizationEndpoint())),
+                                                                                          .matcher(authorizationServerSettings.getAuthorizationEndpoint()),
+                                                                 oAuthConsentService),
                                 OAuthPortalPreAuthenticatedFilter.class)
                .authenticationProvider(portalAuthenticationProvider)
                .with(authorizationServer,

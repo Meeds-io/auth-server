@@ -31,6 +31,7 @@ import org.springframework.stereotype.Component;
 import org.exoplatform.services.listener.ListenerService;
 
 import io.meeds.oauth2.server.dao.OAuthConsentDao;
+import io.meeds.oauth2.server.entity.OAuthConsentEntity;
 import io.meeds.oauth2.server.model.OAuthConsent;
 import io.meeds.oauth2.server.util.EntityMapper;
 
@@ -75,11 +76,18 @@ public class OAuthConsentStorage implements OAuth2AuthorizationConsentService {
               .orElse(null);
   }
 
-  public List<OAuthConsent> findByUser(String username) {
-    return dao.findByPrincipalName(username)
-              .stream()
-              .map(EntityMapper::toSimplifiedObject)
-              .toList();
+  /**
+   * @param username the login whose consents are listed
+   * @param ignoreCase true to match the principal name ignoring case, false to
+   *          use the database's own comparison
+   * @return the consents of the login
+   */
+  public List<OAuthConsent> findByUser(String username, boolean ignoreCase) {
+    List<OAuthConsentEntity> entities = ignoreCase ? dao.findByPrincipalNameIgnoreCase(username)
+                                                   : dao.findByPrincipalName(username);
+    return entities.stream()
+                   .map(EntityMapper::toSimplifiedObject)
+                   .toList();
   }
 
   public List<OAuthConsent> findByClientId(String clientId) {
@@ -90,13 +98,22 @@ public class OAuthConsentStorage implements OAuth2AuthorizationConsentService {
               .toList();
   }
 
-  public void deleteByUserAndClientId(String username, String clientId) {
+  /**
+   * @param username the login whose consents for the client are deleted
+   * @param clientId the identifier of the client
+   * @param ignoreCase true to match the principal name ignoring case, false to
+   *          use the database's own comparison
+   */
+  public void deleteByUserAndClientId(String username, String clientId, boolean ignoreCase) {
     try {
       clientId = getClientId(clientId);
-      dao.findByPrincipalNameAndRegisteredClientId(username, clientId)
-         .stream()
-         .map(EntityMapper::toObject)
-         .forEach(this::remove);
+      List<OAuthConsentEntity> entities = ignoreCase ? dao.findByPrincipalNameIgnoreCaseAndRegisteredClientId(username, clientId)
+                                                     : dao.findByPrincipalNameAndRegisteredClientId(username, clientId)
+                                                          .map(List::of)
+                                                          .orElse(List.of());
+      entities.stream()
+              .map(EntityMapper::toObject)
+              .forEach(this::remove);
     } finally {
       cachedStorage.evictCache();
     }
@@ -114,12 +131,18 @@ public class OAuthConsentStorage implements OAuth2AuthorizationConsentService {
     }
   }
 
-  public void deleteByUser(String username) {
+  /**
+   * @param username the login whose consents are deleted
+   * @param ignoreCase true to match the principal name ignoring case, false to
+   *          use the database's own comparison
+   */
+  public void deleteByUser(String username, boolean ignoreCase) {
     try {
-      dao.findByPrincipalName(username)
-         .stream()
-         .map(EntityMapper::toObject)
-         .forEach(this::remove);
+      List<OAuthConsentEntity> entities = ignoreCase ? dao.findByPrincipalNameIgnoreCase(username)
+                                          : dao.findByPrincipalName(username);
+      entities.stream()
+              .map(EntityMapper::toObject)
+              .forEach(this::remove);
     } finally {
       cachedStorage.evictCache();
     }

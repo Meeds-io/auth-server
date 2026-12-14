@@ -21,6 +21,7 @@ package io.meeds.oauth2.server.security;
 import static io.meeds.oauth2.server.configuration.OAuthSecurityConfiguration.CONSENT_URL;
 import static io.meeds.oauth2.server.configuration.OAuthSecurityConfiguration.LOGIN_URL;
 import static io.meeds.oauth2.server.configuration.OAuthSecurityConfiguration.REGISTER_URL;
+import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_CREATED;
 import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_USED;
 import static io.meeds.oauth2.server.util.Utils.OFFLINE_ACCESS_SCOPE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1018,7 +1019,7 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
     RegisteredClient client = publicClient("sessionless-now-client-" + UUID.randomUUID(), redirectUri);
     oAuthClientService.createClient(client);
     grantConsent(client, USERNAME, OidcScopes.OPENID);
-    revokeTheSessionsOf(USERNAME);
+    revokeTheSessionsOfAMomentAgo(USERNAME);
 
     try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
       MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(oauthUser())
@@ -1049,6 +1050,57 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
                             .andReturn();
 
       assertThat(queryParams(result.getResponse().getHeader(HttpHeaders.LOCATION))).containsKey("code");
+    } finally {
+      forgetTheRevocations();
+    }
+  }
+
+  /**
+   * The user's sessions are revoked by the time the authorization endpoint has
+   * answered (the revocation is stored when the authorization is stored, and no
+   * event is broadcast here): the user's authorizations and consents are
+   * deleted, and the code answered is refused.
+   */
+  @Test
+  @DisplayName("The authorizations and consents of a user whose sessions are revoked once the authorization endpoint has answered are deleted, and its code is refused")
+  void authorizationsOfAUserWhoseSessionsAreRevokedOnceTheEndpointHasAnsweredAreDeleted() throws Exception {
+    String redirectUri = CLIENT_ORIGIN + "/callback/revoked-after-answer-" + UUID.randomUUID();
+    RegisteredClient client = publicClient("revoked-after-answer-client-" + UUID.randomUUID(), redirectUri);
+    oAuthClientService.createClient(client);
+    grantConsent(client, USERNAME, OidcScopes.OPENID);
+    MockHttpSession session = sessionSignedInAt(USERNAME, System.currentTimeMillis() - 1000);
+    AtomicBoolean revokeWhenStored = new AtomicBoolean(true);
+    listenerService.addListener(TOKEN_CREATED, new Listener<Object, OAuth2Authorization>() {
+      @Override
+      public void onEvent(Event<Object, OAuth2Authorization> event) {
+        if (client.getId().equals(event.getData().getRegisteredClientId()) && revokeWhenStored.getAndSet(false)) {
+          revokeTheSessionsOf(USERNAME);
+        }
+      }
+    });
+
+    try (MockedStatic<ServletContainerFactory> servletContainer = noOtherSessionOfTheBrowser()) {
+      MvcResult result = mvc.perform(authorizationRequest("GET", client, redirectUri).with(oauthUser())
+                                                                                     .with(remoteUser(USERNAME))
+                                                                                     .session(session))
+                            .andExpect(status().is3xxRedirection())
+                            .andExpect(header().string(HttpHeaders.LOCATION, containsString(redirectUri)))
+                            .andReturn();
+
+      String code = queryParams(result.getResponse().getHeader(HttpHeaders.LOCATION)).get("code");
+      assertThat(code).isNotBlank();
+      assertThat(revokeWhenStored).isFalse();
+      assertThat(session.isInvalid()).isFalse();
+      assertThat(tokenDao.findByPrincipalName(USERNAME)).noneMatch(token -> client.getId().equals(token.getRegisteredClientId()));
+      assertThat(authorizationConsentService.findById(client.getId(), USERNAME)).isNull();
+      mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                      .param(GRANT_TYPE_PARAM, AuthorizationGrantType.AUTHORIZATION_CODE.getValue())
+                                      .param("code", code)
+                                      .param(REDIRECT_URI_PARAM, redirectUri)
+                                      .param(CLIENT_ID_PARAM, client.getClientId())
+                                      .param(CODE_VERIFIER_PARAM, CODE_VERIFIER))
+         .andExpect(status().isBadRequest())
+         .andExpect(jsonPath(ERROR_PATH).value(OAuth2ErrorCodes.INVALID_GRANT));
     } finally {
       forgetTheRevocations();
     }
@@ -1452,6 +1504,18 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
 
   private long revokeTheSessionsOf(String username) {
     return revokeTheSessionsOf(username, null);
+  }
+
+  /**
+   * A revocation dated before the request that follows: a sign-in the container
+   * makes with no session of its own counts from that request, refused when the
+   * clock is not past the revocation
+   */
+  private void revokeTheSessionsOfAMomentAgo(String username) {
+    long revokedAt = System.currentTimeMillis() - 1000;
+    new SessionRevocationStorage(ExoContainerContext.getService(CacheService.class)).saveUserRevocation(username,
+                                                                                                        new SessionRevocation(revokedAt,
+                                                                                                                              null));
   }
 
   /**

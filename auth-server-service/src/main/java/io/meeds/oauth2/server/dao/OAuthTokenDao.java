@@ -70,7 +70,59 @@ public interface OAuthTokenDao extends JpaRepository<OAuthTokenEntity, String> {
 
   List<OAuthTokenEntity> findByAccessTokenValueNotNullAndPrincipalName(String username);
 
+  /**
+   * The principal-name index does not serve this query: it runs only when a
+   * user lists their tokens.
+   *
+   * @param username a login
+   * @return the authorizations with an access token whose principal name is that
+   *         login, ignoring case
+   */
+  @Query("""
+      SELECT t FROM OAuthToken t
+      WHERE t.accessTokenValue IS NOT NULL
+      AND LOWER(t.principalName) = LOWER(:username)
+      """)
+  List<OAuthTokenEntity> findByAccessTokenValueNotNullAndPrincipalNameIgnoreCase(
+                                                                                 @Param("username")
+                                                                                 String username);
+
   List<OAuthTokenEntity> findByPrincipalName(String username);
+
+  /**
+   * The principal-name index does not serve this query: it runs only when the
+   * authorizations of an account are deleted.
+   *
+   * @param username a login
+   * @return the authorizations whose principal name is that login, ignoring case
+   */
+  @Query("""
+      SELECT t FROM OAuthToken t
+      WHERE LOWER(t.principalName) = LOWER(:username)
+      """)
+  List<OAuthTokenEntity> findByPrincipalNameIgnoreCase(
+                                                       @Param("username")
+                                                       String username);
+
+  /**
+   * The principal-name index does not serve this query: it runs only when the
+   * authorizations of an account for a client are deleted.
+   *
+   * @param username a login
+   * @param clientId the identifier of the registered client
+   * @return the authorizations of that client whose principal name is that
+   *         login, ignoring case
+   */
+  @Query("""
+      SELECT t FROM OAuthToken t
+      WHERE LOWER(t.principalName) = LOWER(:username)
+      AND t.registeredClientId = :clientId
+      """)
+  List<OAuthTokenEntity> findByPrincipalNameIgnoreCaseAndRegisteredClientId(
+                                                                            @Param("username")
+                                                                            String username,
+                                                                            @Param("clientId")
+                                                                            String clientId);
 
   @Query("""
       SELECT t from OAuthToken t

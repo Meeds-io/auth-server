@@ -35,8 +35,18 @@ public class OAuthConsentService {
   @Autowired
   private OAuthConsentStorage storage;
 
+  /** The organization store's rule on the case of a login. */
+  @Autowired
+  private OAuthLoginCaseRule  loginCaseRule;
+
+  /**
+   * @param username the login of the account
+   * @return the consents whose principal name is the login, matched ignoring
+   *         case when the organization store matches logins in any case, and
+   *         with the database's own comparison otherwise
+   */
   public List<OAuthConsent> getConsentsByUser(String username) {
-    return storage.findByUser(username);
+    return storage.findByUser(username, loginCaseRule.isLoginMatchedInAnyCase());
   }
 
   public List<OAuthConsent> getConsentsByClient(String clientId) {
@@ -47,14 +57,30 @@ public class OAuthConsentService {
     return storage.findByUserAndClientId(username, clientId);
   }
 
+  /**
+   * Deletes the authorizations of an account for a client, the tokens and the
+   * consents whose principal name is the login, matched as
+   * {@link #deleteConsentsByUser(String)} does.
+   *
+   * @param username the login of the account
+   * @param clientId the identifier of the client
+   */
   public void deleteConsentByUserAndClient(String username, String clientId) {
     oAuthTokenService.deleteTokensByUserAndClient(username, clientId);
-    storage.deleteByUserAndClientId(username, clientId);
+    storage.deleteByUserAndClientId(username, clientId, loginCaseRule.isLoginMatchedInAnyCase());
   }
 
+  /**
+   * Deletes every authorization of an account, the tokens and the consents
+   * whose principal name is the login. The name is matched ignoring case when
+   * the organization store matches logins in any case, and with the database's
+   * own comparison otherwise.
+   *
+   * @param username the login of the account
+   */
   public void deleteConsentsByUser(String username) {
     oAuthTokenService.deleteTokensByUser(username);
-    storage.deleteByUser(username);
+    storage.deleteByUser(username, loginCaseRule.isLoginMatchedInAnyCase());
   }
 
   public void deleteConsentsByClient(String clientId) {

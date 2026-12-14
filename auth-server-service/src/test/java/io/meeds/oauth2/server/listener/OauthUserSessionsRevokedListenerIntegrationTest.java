@@ -18,6 +18,8 @@
  */
 package io.meeds.oauth2.server.listener;
 
+import static io.meeds.oauth2.server.test.OAuthGrantsTestFixtures.authorization;
+import static io.meeds.oauth2.server.test.OAuthGrantsTestFixtures.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -27,9 +29,10 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
-import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
@@ -42,17 +45,20 @@ import org.springframework.security.oauth2.server.authorization.OAuth2Authorizat
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
-import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
 
 import org.exoplatform.services.listener.ListenerService;
 
+import io.meeds.oauth2.server.dao.OAuthConsentDao;
 import io.meeds.oauth2.server.dao.OAuthTokenDao;
+import io.meeds.oauth2.server.service.OAuthLoginCaseRule;
+import io.meeds.oauth2.server.test.OAuthGrantsTestFixtures;
 import io.meeds.oauth2.server.test.OAuthServiceIntegrationTestSupport;
 
 /**
  * Runs the portal's sessions revoked event through the Spring context: the
  * listener the context scans and registers, the kernel's listener service and
- * the stores, on HSQLDB.
+ * the stores, on HSQLDB. The ignore-case queries of the principal name run on
+ * HSQLDB here; the principal-name index does not serve them.
  */
 @DisplayName("Revocation of the OAuth authorizations when the sessions of an account are ended")
 class OauthUserSessionsRevokedListenerIntegrationTest extends OAuthServiceIntegrationTestSupport {
@@ -73,6 +79,12 @@ class OauthUserSessionsRevokedListenerIntegrationTest extends OAuthServiceIntegr
 
   @Autowired
   private OAuthTokenDao                     tokenDao;
+
+  @Autowired
+  private OAuthConsentDao                   consentDao;
+
+  @Autowired
+  private OAuthLoginCaseRule               loginCaseRule;
 
   @Test
   void eventRevokesTheTokensAndConsentsOfThatUserOnly() {
@@ -98,6 +110,88 @@ class OauthUserSessionsRevokedListenerIntegrationTest extends OAuthServiceIntegr
     assertThat(authorizationConsentService.findById(client.getId(), user)).isNull();
     assertThat(authorizationService.findById(otherAuthorization.getId())).isNotNull();
     assertThat(authorizationConsentService.findById(client.getId(), otherUser)).isNotNull();
+  }
+
+  /**
+   * The principal name of a token is the user id the request signed in with.
+   * The organization store matches a login in any case by default, so the
+   * authorizations of an account are matched ignoring case.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "true", "TRUE" })
+  @DisplayName("The tokens and consents stored under another spelling of the login are revoked when the organization store matches logins in any case")
+  void eventRevokesTheTokensAndConsentsStoredUnderAnotherSpellingOfTheLogin(String insensitive) {
+    RegisteredClient client = client("revoke-spelling-client-" + UUID.randomUUID());
+    registeredClientRepository.save(client);
+    String suffix = UUID.randomUUID().toString();
+    String storedLogin = "john-" + suffix;
+    String typedLogin = "John-" + suffix;
+    String otherUser = "johnny-" + suffix;
+    OAuth2Authorization typedAuthorization = authorization(client, typedLogin);
+    OAuth2Authorization storedAuthorization = authorization(client, storedLogin);
+    OAuth2Authorization otherAuthorization = authorization(client, otherUser);
+    saveAll(client, typedAuthorization, storedAuthorization, otherAuthorization);
+    // Two principal names that differ by case: the derived query matches one of them, the ignore-case query both
+    assertThat(tokenDao.findByPrincipalName(storedLogin)).extracting("id").containsExactly(storedAuthorization.getId());
+    assertThat(consentDao.findByPrincipalName(storedLogin)).hasSize(1);
+    assertThat(tokenDao.findByPrincipalNameIgnoreCase(storedLogin)).extracting("id")
+                                                                   .containsExactlyInAnyOrder(typedAuthorization.getId(),
+                                                                                              storedAuthorization.getId());
+    assertThat(consentDao.findByPrincipalNameIgnoreCase(storedLogin)).hasSize(2);
+
+    withLoginsMatchedInAnyCase(insensitive, () -> listenerService.broadcast(EVENT_NAME, storedLogin, null));
+
+    assertThat(tokenDao.findById(typedAuthorization.getId())).isEmpty();
+    assertThat(tokenDao.findById(storedAuthorization.getId())).isEmpty();
+    assertThat(authorizationConsentService.findById(client.getId(), typedLogin)).isNull();
+    assertThat(authorizationConsentService.findById(client.getId(), storedLogin)).isNull();
+    // Another account whose login only contains the revoked one is left alone
+    assertThat(tokenDao.findById(otherAuthorization.getId())).isPresent();
+    assertThat(authorizationConsentService.findById(client.getId(), otherUser)).isNotNull();
+  }
+
+  /**
+   * When the organization store does not match logins in any case, the
+   * database's own comparison applies: on HSQLDB it tells {@code John} and
+   * {@code john} apart.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "false", "FALSE", "off" })
+  @DisplayName("The database's own comparison applies when the organization store does not match logins in any case")
+  void eventMatchesThePrincipalNameWithTheDatabaseComparisonWhenLoginsAreNotMatchedInAnyCase(String insensitive) {
+    RegisteredClient client = client("revoke-exact-client-" + UUID.randomUUID());
+    registeredClientRepository.save(client);
+    String suffix = UUID.randomUUID().toString();
+    String storedLogin = "john-" + suffix;
+    String otherAccount = "John-" + suffix;
+    OAuth2Authorization storedAuthorization = authorization(client, storedLogin);
+    OAuth2Authorization otherAuthorization = authorization(client, otherAccount);
+    saveAll(client, storedAuthorization, otherAuthorization);
+
+    withLoginsMatchedInAnyCase(insensitive, () -> listenerService.broadcast(EVENT_NAME, storedLogin, null));
+
+    assertThat(tokenDao.findById(storedAuthorization.getId())).isEmpty();
+    assertThat(authorizationConsentService.findById(client.getId(), storedLogin)).isNull();
+    assertThat(tokenDao.findById(otherAuthorization.getId())).isPresent();
+    assertThat(authorizationConsentService.findById(client.getId(), otherAccount)).isNotNull();
+  }
+
+  /**
+   * The case rule is the organization store's property, true when none is set
+   */
+  @Test
+  @DisplayName("Logins are matched in any case when the organization store's property is not set")
+  void loginsAreMatchedInAnyCaseWhenThePropertyIsNotSet() {
+    RegisteredClient client = client("revoke-default-client-" + UUID.randomUUID());
+    registeredClientRepository.save(client);
+    String suffix = UUID.randomUUID().toString();
+    OAuth2Authorization typedAuthorization = authorization(client, "John-" + suffix);
+    saveAll(client, typedAuthorization);
+
+    listenerService.broadcast(EVENT_NAME, "john-" + suffix, null);
+
+    assertThat(tokenDao.findById(typedAuthorization.getId())).isEmpty();
+    assertThat(authorizationConsentService.findById(client.getId(), "John-" + suffix)).isNull();
   }
 
   /**
@@ -159,31 +253,12 @@ class OauthUserSessionsRevokedListenerIntegrationTest extends OAuthServiceIntegr
                                  Set.of(OidcScopes.OPENID));
   }
 
-  private static OAuth2Authorization authorization(RegisteredClient client, String principalName) {
-    OAuth2AccessToken token = new OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER,
-                                                    "token-" + UUID.randomUUID(),
-                                                    Instant.now(),
-                                                    Instant.now().plusSeconds(300),
-                                                    Set.of(OidcScopes.OPENID));
-    return OAuth2Authorization.withRegisteredClient(client)
-                              .principalName(principalName)
-                              .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
-                              .accessToken(token)
-                              .build();
+  private void saveAll(RegisteredClient client, OAuth2Authorization... authorizations) {
+    OAuthGrantsTestFixtures.saveAll(authorizationService, authorizationConsentService, client, authorizations);
   }
 
-  private static RegisteredClient client(String clientId) {
-    return RegisteredClient.withId(clientId + "-id")
-                           .clientId(clientId)
-                           .clientName(clientId)
-                           .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
-                           .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
-                           .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
-                           .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
-                           .redirectUri("https://client.com/callback")
-                           .scope(OidcScopes.OPENID)
-                           .clientSettings(ClientSettings.builder().build())
-                           .build();
+  private void withLoginsMatchedInAnyCase(String value, Runnable action) {
+    OAuthGrantsTestFixtures.withLoginsMatchedInAnyCase(loginCaseRule, value, action);
   }
 
 }
