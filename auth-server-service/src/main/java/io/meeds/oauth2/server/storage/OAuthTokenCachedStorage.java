@@ -76,6 +76,11 @@ public class OAuthTokenCachedStorage {
    * token. A deleted or revoked authorization of either kind is never written
    * again: its save is refused.
    *
+   * The cache is cleared once the save succeeded. A refused save throws before
+   * that, so it clears nothing here: {@link OAuthTokenStorage#save} clears it
+   * when the save is refused. The clear also drops the results of the loads of
+   * the finders that are in flight on this node (see {@link #findById(String)}).
+   *
    * @param authorization {@link OAuth2Authorization} to save
    * @throws OAuth2AuthenticationException with the {@code invalid_grant} error
    *           when the authorization was read from the store or carries a
@@ -129,14 +134,41 @@ public class OAuthTokenCachedStorage {
     }
   }
 
-  @Cacheable(CACHE_NAME)
+  /**
+   * Finds an authorization by its identifier, from the cache or else from the
+   * store. The cache loads a missing entry once per key and drops a load that a
+   * clear of the cache overtook ({@code sync}): a load that read the
+   * authorization before it was deleted, and ends after the deletion cleared
+   * the cache, does not put it back in the cache of this node. The cache keeps
+   * no entry for an authorization that does not exist.
+   * <p>
+   * This is not absolute: a load already past its check when the cache is
+   * cleared still writes its value, and so does a load that reads the row after
+   * the clear when the deletion commits later; the cache's time to live bounds
+   * both.
+   *
+   * @param id identifier of the authorization
+   * @return the {@link OAuth2Authorization}, null when none exists
+   */
+  @Cacheable(cacheNames = CACHE_NAME, sync = true)
   public OAuth2Authorization findById(String id) {
     return dao.findById(id)
               .map(EntityMapper::toObject)
               .orElse(null);
   }
 
-  @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}")
+  /**
+   * Finds an authorization by one of its tokens, from the cache or else from
+   * the store. As {@link #findById(String)}, the cache loads a missing entry
+   * once per key and drops a load that a clear of the cache overtook
+   * ({@code sync}): a deleted authorization is not put back in the cache of
+   * this node by a lookup that overlapped its deletion.
+   *
+   * @param token value of the token, null for none
+   * @param tokenType type of the token, null to search every kind of token
+   * @return the {@link OAuth2Authorization}, null when none exists
+   */
+  @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}", sync = true)
   @SneakyThrows
   public OAuth2Authorization findByToken(String token, OAuth2TokenType tokenType) {
     if (token == null) {

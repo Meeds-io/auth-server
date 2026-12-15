@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.List;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
@@ -52,9 +53,24 @@ public class OAuthTokenStorage implements OAuth2AuthorizationService {
   @Autowired
   private ListenerService         listenerService;
 
+  /**
+   * Saves an authorization, see {@link OAuthTokenCachedStorage#save}. When the
+   * save is refused, the cache is cleared before the refusal is thrown: the
+   * refusal means the store does not hold the authorization, which a cached
+   * entry may still hold.
+   *
+   * @param authorization {@link OAuth2Authorization} to save
+   * @throws OAuth2AuthenticationException with the {@code invalid_grant} error
+   *           when the save is refused
+   */
   @Override
   public void save(OAuth2Authorization authorization) {
-    cachedStorage.save(authorization);
+    try {
+      cachedStorage.save(authorization);
+    } catch (OAuth2AuthenticationException e) {
+      cachedStorage.evictCache();
+      throw e;
+    }
   }
 
   @Override
