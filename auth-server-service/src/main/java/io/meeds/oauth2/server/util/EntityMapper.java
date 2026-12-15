@@ -19,6 +19,7 @@
 package io.meeds.oauth2.server.util;
 
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -77,6 +78,13 @@ public class EntityMapper {
   public static final String       CLIENT_IS_CIMD_SETTING    = "is_cimd";
 
   public static final String       CLIENT_CREATION_DATE      = "creation_date";
+
+  /**
+   * The attribute that tells an authorization read from the store: an
+   * authorization built from one, as a grant does to add its tokens, carries it
+   * over, a new authorization has none. It is never stored.
+   */
+  public static final String       STORED_AUTHORIZATION_MARK = "io.meeds.oauth2.server.stored";
 
   private static final String      TOKEN_NAME_SETTING        = "token_name";
 
@@ -182,6 +190,7 @@ public class EntityMapper {
                                                              .authorizationGrantType(new AuthorizationGrantType(entity.getAuthorizationGrantType()))
                                                              .authorizedScopes(entity.getAuthorizedScopes());
     entity.getAttributes().forEach(builder::attribute);
+    builder.attribute(STORED_AUTHORIZATION_MARK, Boolean.TRUE);
 
     if (entity.getState() != null) {
       builder.attribute(OAuth2ParameterNames.STATE, entity.getState());
@@ -247,7 +256,9 @@ public class EntityMapper {
     entity.setPrincipalName(authorization.getPrincipalName());
     entity.setAuthorizationGrantType(authorization.getAuthorizationGrantType().getValue());
     entity.setAuthorizedScopes(authorization.getAuthorizedScopes());
-    entity.setAttributes(authorization.getAttributes());
+    Map<String, Object> attributes = new LinkedHashMap<>(authorization.getAttributes());
+    attributes.remove(STORED_AUTHORIZATION_MARK);
+    entity.setAttributes(attributes);
 
     String state = authorization.getAttribute(OAuth2ParameterNames.STATE);
     if (state != null) {

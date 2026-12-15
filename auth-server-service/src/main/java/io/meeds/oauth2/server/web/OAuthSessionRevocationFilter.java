@@ -143,7 +143,12 @@ public class OAuthSessionRevocationFilter extends OncePerRequestFilter {
     // request's start is at or before a revocation dated since
     if (UserSessionGuard.isSignInRevoked(request, storedLogin, getCacheService())
         || UserSessionGuard.isSignInRevoked(storedLogin, requestStart, getCacheService())) {
-      oAuthConsentService.deleteConsentsByUser(storedLogin);
+      try {
+        oAuthConsentService.deleteConsentsByUser(storedLogin);
+      } catch (RuntimeException e) {
+        log.error("Error deleting the OAuth authorizations of user {}, whose sessions are revoked", storedLogin, e);
+        throw e;
+      }
       log.debug("Deleted the OAuth authorizations of user {}, whose sessions are revoked", storedLogin);
     }
   }

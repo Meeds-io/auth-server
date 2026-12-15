@@ -18,6 +18,7 @@
  */
 package io.meeds.oauth2.server.storage;
 
+import static io.meeds.oauth2.server.util.EntityMapper.STORED_AUTHORIZATION_MARK;
 import static io.meeds.oauth2.server.util.EntityMapper.hashToken;
 import static io.meeds.oauth2.server.util.EntityMapper.toEntity;
 import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_CREATED;
@@ -67,24 +68,25 @@ public class OAuthTokenCachedStorage {
 
   /**
    * Saves an authorization: inserts it when it is new, updates it otherwise.
-   * An authorization that carries a refresh token is only ever updated, in
-   * one statement that writes nothing when the authorization does not exist: a
-   * new authorization (authorization request, client credentials, device
-   * authorization) carries none, the authorization code or device code grant
-   * adds it to the row they found. A deleted or revoked authorization that
-   * carries a refresh token is never written again: its save is refused.
+   * An authorization read from the store (a grant found it and adds its
+   * tokens) or that carries a refresh token is only ever updated, in one
+   * statement that writes nothing when the authorization does not exist: a new
+   * authorization (authorization request, client credentials, device
+   * authorization) is neither read from the store nor carries a refresh
+   * token. A deleted or revoked authorization of either kind is never written
+   * again: its save is refused.
    *
    * @param authorization {@link OAuth2Authorization} to save
    * @throws OAuth2AuthenticationException with the {@code invalid_grant} error
-   *           when the authorization carries a refresh token and does not
-   *           exist
+   *           when the authorization was read from the store or carries a
+   *           refresh token and does not exist
    */
   @CacheEvict(cacheNames = CACHE_NAME, allEntries = true)
   public void save(OAuth2Authorization authorization) { // NOSONAR
     OAuthTokenEntity existingEntity = dao.findById(authorization.getId())
                                          .orElse(null);
     OAuthTokenEntity entityToSave = toEntity(authorization, getHmacKey());
-    if (authorization.getRefreshToken() != null) {
+    if (isOfAStoredAuthorization(authorization)) {
       if (existingEntity == null || dao.updateExisting(entityToSave) != 1) {
         log.debug("Refused to save the authorization {}, which does not exist", authorization.getId());
         throw new OAuth2AuthenticationException(new OAuth2Error(OAuth2ErrorCodes.INVALID_GRANT,
@@ -106,6 +108,16 @@ public class OAuthTokenCachedStorage {
                                   EntityMapper.toObject(savedEntity));
       }
     }
+  }
+
+  /**
+   * @param authorization the authorization to save
+   * @return true when the authorization was read from the store, or carries a
+   *         refresh token, which a new authorization never does
+   */
+  private static boolean isOfAStoredAuthorization(OAuth2Authorization authorization) {
+    return authorization.getRefreshToken() != null
+           || authorization.getAttribute(STORED_AUTHORIZATION_MARK) != null;
   }
 
   @CacheEvict(cacheNames = CACHE_NAME, allEntries = true)

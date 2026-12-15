@@ -186,6 +186,75 @@ class OAuthTokenStorageIntegrationTest extends OAuthServiceIntegrationTestSuppor
   }
 
   @Test
+  @DisplayName("A deleted authorization a grant found stays deleted when the grant saves it with no refresh token: the save is refused as invalid_grant")
+  void aDeletedAuthorizationAGrantFoundStaysDeletedWhenItIsSavedWithNoRefreshToken() {
+    RegisteredClient client = registeredClient();
+    String user = "user-" + UUID.randomUUID();
+    OAuth2Authorization request = authorizationCodeRequest(client, user);
+    authorizationService.save(request);
+    OAuth2Authorization found = authorizationService.findByToken(codeOf(request), new OAuth2TokenType(OAuth2ParameterNames.CODE));
+    assertThat(found).isNotNull();
+    authorizationService.remove(found);
+    OAuth2Authorization exchanged = OAuth2Authorization.from(found).accessToken(accessToken()).build();
+
+    assertThatThrownBy(() -> authorizationService.save(exchanged)).isInstanceOfSatisfying(OAuth2AuthenticationException.class,
+                                                                                         e -> assertThat(e.getError()
+                                                                                                          .getErrorCode()).isEqualTo(OAuth2ErrorCodes.INVALID_GRANT));
+
+    assertThat(dao.findById(request.getId())).isEmpty();
+    assertThat(dao.findByPrincipalNameAndRegisteredClientId(user, client.getId())).isEmpty();
+  }
+
+  @Test
+  @DisplayName("A deleted authorization found by its state stays deleted when the consent step saves it with its authorization code")
+  void aDeletedAuthorizationFoundByItsStateStaysDeletedWhenTheConsentStepSavesIt() {
+    RegisteredClient client = registeredClient();
+    String user = "user-" + UUID.randomUUID();
+    String state = "state-" + UUID.randomUUID();
+    OAuth2Authorization request = OAuth2Authorization.withRegisteredClient(client)
+                                                     .principalName(user)
+                                                     .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+                                                     .authorizedScopes(Set.of(OidcScopes.OPENID))
+                                                     .attribute(OAuth2ParameterNames.STATE, state)
+                                                     .build();
+    authorizationService.save(request);
+    OAuth2Authorization found = authorizationService.findByToken(state, new OAuth2TokenType(OAuth2ParameterNames.STATE));
+    assertThat(found).isNotNull();
+    authorizationService.remove(found);
+    Instant now = Instant.now();
+    OAuth2Authorization consented = OAuth2Authorization.from(found)
+                                                       .token(new OAuth2AuthorizationCode("code-" + UUID.randomUUID(),
+                                                                                          now,
+                                                                                          now.plusSeconds(300)))
+                                                       .attributes(attributes -> attributes.remove(OAuth2ParameterNames.STATE))
+                                                       .build();
+
+    assertThatThrownBy(() -> authorizationService.save(consented)).isInstanceOfSatisfying(OAuth2AuthenticationException.class,
+                                                                                         e -> assertThat(e.getError()
+                                                                                                          .getErrorCode()).isEqualTo(OAuth2ErrorCodes.INVALID_GRANT));
+
+    assertThat(dao.findById(request.getId())).isEmpty();
+  }
+
+  @Test
+  @DisplayName("An authorization a grant found is updated with the tokens it adds, with no refresh token, and the stored row holds no mark of having been read")
+  void anAuthorizationAGrantFoundIsUpdatedWithTheTokensItAdds() {
+    RegisteredClient client = registeredClient();
+    String user = "user-" + UUID.randomUUID();
+    OAuth2Authorization request = authorizationCodeRequest(client, user);
+    authorizationService.save(request);
+    OAuth2Authorization found = authorizationService.findByToken(codeOf(request), new OAuth2TokenType(OAuth2ParameterNames.CODE));
+    assertThat(found).isNotNull();
+
+    authorizationService.save(OAuth2Authorization.from(found).accessToken(accessToken()).build());
+
+    assertThat(dao.findByPrincipalNameAndRegisteredClientId(user, client.getId())).hasSize(1);
+    OAuthTokenEntity row = dao.findById(request.getId()).orElseThrow();
+    assertThat(row.getAccessTokenHash()).isNotNull();
+    assertThat(row.getAttributes()).doesNotContainKey(EntityMapper.STORED_AUTHORIZATION_MARK);
+  }
+
+  @Test
   @DisplayName("An authorization carrying a refresh token that was never stored is refused and not inserted")
   void refreshedAuthorizationNeverStoredIsRefusedAndNotInserted() {
     RegisteredClient client = registeredClient();
@@ -345,6 +414,10 @@ class OAuthTokenStorageIntegrationTest extends OAuthServiceIntegrationTestSuppor
                                                        .build();
     authorizationService.save(exchanged);
     return exchanged;
+  }
+
+  private static String codeOf(OAuth2Authorization authorization) {
+    return authorization.getToken(OAuth2AuthorizationCode.class).getToken().getTokenValue();
   }
 
   private static OAuth2Authorization refreshedAuthorization(RegisteredClient client, String principalName) {

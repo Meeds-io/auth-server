@@ -21,12 +21,14 @@ package io.meeds.oauth2.server.web;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -54,6 +56,7 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
@@ -84,6 +87,11 @@ import io.meeds.web.security.model.SessionRevocation;
 import io.meeds.web.security.model.SingleSignOnSignIn;
 import io.meeds.web.security.storage.SessionRevocationStorage;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpSession;
@@ -299,6 +307,37 @@ class OAuthSessionRevocationFilterTest {
     assertFalse(session.isInvalid());
     assertEquals("john", request.getRemoteUser());
     assertEquals(0, response.getCookies().length);
+  }
+
+  @Test
+  @DisplayName("A failure of the deletion once the chain has answered is logged with the user it concerned, then rethrown")
+  void failureOfTheDeletionOnceTheChainHasAnsweredIsLoggedWithTheUser() throws Exception {
+    MockHttpSession session = sessionSignedInAt("john", CHANGED_AT - 1);
+    MockHttpServletRequest request = request("GET", AUTHORIZE, "john", session);
+    MockHttpServletResponse response = new MockHttpServletResponse();
+    doAnswer(invocation -> {
+      revoke("john");
+      return null;
+    }).when(chain).doFilter(request, response);
+    IllegalStateException failure = new IllegalStateException("the authorizations cannot be deleted");
+    doThrow(failure).when(consentService).deleteConsentsByUser("john");
+    Logger filterLogger = (Logger) LoggerFactory.getLogger(OAuthSessionRevocationFilter.class);
+    ListAppender<ILoggingEvent> logAppender = new ListAppender<>();
+    logAppender.start();
+    filterLogger.addAppender(logAppender);
+
+    try {
+      IllegalStateException thrown = assertThrows(IllegalStateException.class,
+                                                  () -> filter.doFilter(request, response, chain));
+      assertSame(failure, thrown);
+    } finally {
+      filterLogger.detachAppender(logAppender);
+    }
+
+    List<ILoggingEvent> errors = logAppender.list.stream().filter(e -> e.getLevel() == Level.ERROR).toList();
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0).getFormattedMessage().contains("john"));
+    assertSame(failure, ((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable());
   }
 
   @Test
