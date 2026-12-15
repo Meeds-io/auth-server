@@ -46,18 +46,26 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -85,6 +93,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
+import org.springframework.security.oauth2.core.endpoint.OAuth2ParameterNames;
 import org.springframework.security.oauth2.core.oidc.OidcScopes;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsent;
@@ -97,10 +106,22 @@ import org.springframework.security.oauth2.server.authorization.settings.ClientS
 import org.springframework.security.oauth2.server.authorization.settings.OAuth2TokenFormat;
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.test.util.AopTestUtils;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
+
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import com.sun.net.httpserver.HttpServer;
 
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
@@ -113,11 +134,16 @@ import org.exoplatform.services.listener.Listener;
 import org.exoplatform.services.listener.ListenerService;
 import org.exoplatform.web.UserSessionGuard;
 
+import io.meeds.commons.http.HostResolver;
+import io.meeds.commons.http.SafeHttpFetcher;
 import io.meeds.oauth2.server.dao.OAuthTokenDao;
+import io.meeds.oauth2.server.plugin.OAuthCimdClientConverter;
+import io.meeds.oauth2.server.plugin.OAuthCimdClientResolver;
 import io.meeds.oauth2.server.service.OAuthClientService;
 import io.meeds.oauth2.server.service.OAuthSettingService;
 import io.meeds.oauth2.server.service.OAuthTokenService;
 import io.meeds.oauth2.server.test.OAuthServiceIntegrationTestSupport;
+import io.meeds.oauth2.server.util.Utils;
 import io.meeds.oauth2.server.web.OAuthPortalPreAuthenticatedFilter;
 import io.meeds.oauth2.server.web.OAuthSessionRevocationFilter;
 import io.meeds.portal.security.model.SignInTime;
@@ -213,6 +239,16 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
 
   private static final int                  DCR_LIMIT_REQUESTS               = 10;
 
+  private static final String               TOKEN_EXCHANGE_GRANT             = AuthorizationGrantType.TOKEN_EXCHANGE.getValue();
+
+  private static final String               SUBJECT_TOKEN_TYPE_VALUE         = "urn:ietf:params:oauth:token-type:access_token";
+
+  private static final String               CLIENT_ASSERTION_TYPE_VALUE      = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+  private static final String               GRANT_TYPES_PATH                 = "$.grant_types";
+
+  private static final String               CIMD_HOST                        = "client.example.org";
+
   private final ObjectMapper                objectMapper                     = new ObjectMapper();
 
   @Autowired
@@ -223,6 +259,9 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
 
   @Autowired
   private RegisteredClientRepository        registeredClientRepository;
+
+  @Autowired
+  private OAuthCimdClientConverter          cimdClientConverter;
 
   @Autowired
   private OAuthTokenService                 oAuthTokenService;
@@ -864,6 +903,182 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
        .andExpect(status().isOk())
        .andExpect(jsonPath(ACCESS_TOKEN_PATH).exists())
        .andExpect(jsonPath(TOKEN_TYPE_PATH).value(BEARER_VALUE));
+  }
+
+  @Test
+  @DisplayName("A DCR registration that lists the token-exchange grant is accepted without it, and the token-exchange request of the client is refused as an unsupported grant type")
+  void dcrConfidentialRegistrationListingTokenExchangeIsAcceptedWithoutItAndItsRequestIsRefused() throws Exception {
+    resetSelfRegistrationRate();
+    Map<String, Object> request = dcrRegistration(List.of(CLIENT_ORIGIN + "/callback/exchange-basic-" + UUID.randomUUID()),
+                                                  List.of(AuthorizationGrantType.AUTHORIZATION_CODE.getValue(),
+                                                          AuthorizationGrantType.CLIENT_CREDENTIALS.getValue(),
+                                                          TOKEN_EXCHANGE_GRANT));
+    request.put(TOKEN_ENDPOINT_AUTH_METHOD_PARAM, ClientAuthenticationMethod.CLIENT_SECRET_BASIC.getValue());
+
+    MvcResult registration = mvc.perform(post(REGISTER_URL).contentType(APPLICATION_JSON)
+                                                           .content(toJson(request)))
+                                .andExpect(status().isCreated())
+                                .andExpect(jsonPath("$.client_secret").isNotEmpty())
+                                .andExpect(jsonPath(GRANT_TYPES_PATH, hasItem(AuthorizationGrantType.CLIENT_CREDENTIALS.getValue())))
+                                .andExpect(jsonPath(GRANT_TYPES_PATH, not(hasItem(TOKEN_EXCHANGE_GRANT))))
+                                .andReturn();
+    JsonNode registered = objectMapper.readTree(registration.getResponse().getContentAsString());
+    String clientId = registered.path(CLIENT_ID_PARAM).asString();
+    String clientSecret = registered.path("client_secret").asString();
+    assertThat(oAuthClientService.getClient(clientId, true).getAuthorizationGrantTypes()).contains(AuthorizationGrantType.AUTHORIZATION_CODE,
+                                                                                                   AuthorizationGrantType.CLIENT_CREDENTIALS)
+                                                                                         .doesNotContain(AuthorizationGrantType.TOKEN_EXCHANGE);
+
+    MvcResult subject = mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                                        .header(AUTHORIZATION, basic(clientId, clientSecret))
+                                                        .param(GRANT_TYPE_PARAM, AuthorizationGrantType.CLIENT_CREDENTIALS.getValue())
+                                                        .param(SCOPE_PARAM, OidcScopes.OPENID))
+                           .andExpect(status().isOk())
+                           .andReturn();
+    String subjectToken = objectMapper.readTree(subject.getResponse().getContentAsString()).path("access_token").asString();
+
+    mvc.perform(tokenExchangeRequest(subjectToken).header(AUTHORIZATION, basic(clientId, clientSecret)))
+       .andExpect(status().isBadRequest())
+       .andExpect(jsonPath(ERROR_PATH).value(OAuth2ErrorCodes.UNSUPPORTED_GRANT_TYPE));
+  }
+
+  @Test
+  @DisplayName("A DCR private_key_jwt registration that lists the token-exchange grant is accepted without it, and the token-exchange request of the client is refused as an unsupported grant type")
+  void dcrPrivateKeyJwtRegistrationListingTokenExchangeIsAcceptedWithoutItAndItsRequestIsRefused() throws Exception {
+    resetSelfRegistrationRate();
+    RSAKey key = new RSAKeyGenerator(2048).keyID("exchange-key-" + UUID.randomUUID()).generate();
+    try (StubServer jwksServer = new StubServer()) {
+      String jwksUri = "http://127.0.0.1:%s/jwks.json".formatted(jwksServer.port());
+      jwksServer.serve("/jwks.json", new JWKSet(key.toPublicJWK()).toString());
+      Map<String, Object> request = dcrRegistration(List.of(CLIENT_ORIGIN + "/callback/exchange-jwt-" + UUID.randomUUID()),
+                                                    List.of(AuthorizationGrantType.AUTHORIZATION_CODE.getValue(),
+                                                            AuthorizationGrantType.CLIENT_CREDENTIALS.getValue(),
+                                                            TOKEN_EXCHANGE_GRANT));
+      request.put(TOKEN_ENDPOINT_AUTH_METHOD_PARAM, ClientAuthenticationMethod.PRIVATE_KEY_JWT.getValue());
+      request.put("token_endpoint_auth_signing_alg", JWSAlgorithm.RS256.getName());
+      request.put("jwks_uri", jwksUri);
+
+      MvcResult registration = mvc.perform(post(REGISTER_URL).contentType(APPLICATION_JSON)
+                                                             .content(toJson(request)))
+                                  .andExpect(status().isCreated())
+                                  .andExpect(jsonPath("$.token_endpoint_auth_method").value(ClientAuthenticationMethod.PRIVATE_KEY_JWT.getValue()))
+                                  .andExpect(jsonPath(GRANT_TYPES_PATH, hasItem(AuthorizationGrantType.CLIENT_CREDENTIALS.getValue())))
+                                  .andExpect(jsonPath(GRANT_TYPES_PATH, not(hasItem(TOKEN_EXCHANGE_GRANT))))
+                                  .andReturn();
+      String clientId = objectMapper.readTree(registration.getResponse().getContentAsString()).path(CLIENT_ID_PARAM).asString();
+      RegisteredClient stored = oAuthClientService.getClient(clientId, true);
+      assertThat(stored.getAuthorizationGrantTypes()).contains(AuthorizationGrantType.AUTHORIZATION_CODE,
+                                                               AuthorizationGrantType.CLIENT_CREDENTIALS)
+                                                     .doesNotContain(AuthorizationGrantType.TOKEN_EXCHANGE);
+      assertThat(stored.getClientSettings().getJwkSetUrl()).isEqualTo(jwksUri);
+
+      MvcResult subject = mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                                          .param(GRANT_TYPE_PARAM, AuthorizationGrantType.CLIENT_CREDENTIALS.getValue())
+                                                          .param(SCOPE_PARAM, OidcScopes.OPENID)
+                                                          .param(CLIENT_ID_PARAM, clientId)
+                                                          .param(OAuth2ParameterNames.CLIENT_ASSERTION_TYPE, CLIENT_ASSERTION_TYPE_VALUE)
+                                                          .param(OAuth2ParameterNames.CLIENT_ASSERTION, clientAssertion(clientId, key)))
+                             .andExpect(status().isOk())
+                             .andReturn();
+      String subjectToken = objectMapper.readTree(subject.getResponse().getContentAsString()).path("access_token").asString();
+
+      mvc.perform(tokenExchangeRequest(subjectToken).param(CLIENT_ID_PARAM, clientId)
+                                                    .param(OAuth2ParameterNames.CLIENT_ASSERTION_TYPE, CLIENT_ASSERTION_TYPE_VALUE)
+                                                    .param(OAuth2ParameterNames.CLIENT_ASSERTION, clientAssertion(clientId, key)))
+         .andExpect(status().isBadRequest())
+         .andExpect(jsonPath(ERROR_PATH).value(OAuth2ErrorCodes.UNSUPPORTED_GRANT_TYPE));
+    }
+  }
+
+  @Test
+  @DisplayName("A client stored with the token-exchange grant has its token-exchange request refused as an unsupported grant type")
+  void clientStoredWithTheTokenExchangeGrantHasItsRequestRefused() throws Exception {
+    RegisteredClient client = RegisteredClient.from(confidentialOpaqueClient("exchange-stored-client-" + UUID.randomUUID(),
+                                                                             CLIENT_SECRET_VALUE))
+                                              .authorizationGrantType(AuthorizationGrantType.TOKEN_EXCHANGE)
+                                              .build();
+    registeredClientRepository.save(client);
+    assertThat(registeredClientRepository.findByClientId(client.getClientId()).getAuthorizationGrantTypes()).contains(AuthorizationGrantType.TOKEN_EXCHANGE);
+    String subjectToken = issueClientCredentialsToken(client);
+
+    mvc.perform(tokenExchangeRequest(subjectToken).header(AUTHORIZATION, basic(client.getClientId(), CLIENT_SECRET_VALUE)))
+       .andExpect(status().isBadRequest())
+       .andExpect(jsonPath(ERROR_PATH).value(OAuth2ErrorCodes.UNSUPPORTED_GRANT_TYPE));
+  }
+
+  @Test
+  @DisplayName("A CIMD document that lists the token-exchange grant registers its client without it")
+  void cimdDocumentListingTokenExchangeRegistersItsClientWithoutIt() throws Exception {
+    resetSelfRegistrationRate();
+    try (StubServer documents = new StubServer()) {
+      String clientId = "http://%s:%s/metadata-%s".formatted(CIMD_HOST, documents.port(), UUID.randomUUID());
+      Map<String, Object> document = new LinkedHashMap<>();
+      document.put(CLIENT_ID_PARAM, clientId);
+      document.put(CLIENT_NAME_PARAM, "CIMD exchange client");
+      document.put(REDIRECT_URIS_PARAM, List.of(CLIENT_ORIGIN + "/callback/exchange-cimd-" + UUID.randomUUID()));
+      document.put(GRANT_TYPES_PARAM, List.of(AuthorizationGrantType.AUTHORIZATION_CODE.getValue(),
+                                              AuthorizationGrantType.REFRESH_TOKEN.getValue(),
+                                              TOKEN_EXCHANGE_GRANT));
+      document.put(RESPONSE_TYPES_PARAM, List.of("code"));
+      document.put(TOKEN_ENDPOINT_AUTH_METHOD_PARAM, ClientAuthenticationMethod.NONE.getValue());
+      documents.serve(URI.create(clientId).getPath(), toJson(document));
+      OAuthCimdClientResolver resolver = new OAuthCimdClientResolver();
+      try (SafeHttpFetcher fetcher = new SafeHttpFetcher(Utils.urlFetchPolicy(Utils.CIMD_MAX_BYTES)
+                                                              .allowedSchemes(Set.of("http"))
+                                                              .allowedPorts(Set.of(documents.port()))
+                                                              .resolver(cimdHostResolver())
+                                                              .internalAddressesAllowed(true)
+                                                              .build())) {
+        ReflectionTestUtils.setField(resolver, "fetcher", fetcher);
+
+        oAuthClientService.register(cimdClientConverter.convert(resolver.resolve(clientId), Set.of()));
+      }
+
+      assertThat(oAuthClientService.getClient(clientId, true).getAuthorizationGrantTypes()).contains(AuthorizationGrantType.AUTHORIZATION_CODE,
+                                                                                                     AuthorizationGrantType.REFRESH_TOKEN)
+                                                                                           .doesNotContain(AuthorizationGrantType.TOKEN_EXCHANGE);
+    }
+  }
+
+  @Test
+  @DisplayName("A DCR client that lists the token-exchange grant completes the authorization code flow with PKCE and refreshes its access token")
+  void dcrClientListingTokenExchangeCompletesTheCodeFlowAndRefreshes() throws Exception {
+    resetSelfRegistrationRate();
+    String redirectUri = CLIENT_ORIGIN + "/callback/exchange-refresh-" + UUID.randomUUID();
+    MvcResult registration = mvc.perform(post(REGISTER_URL).contentType(APPLICATION_JSON)
+                                                           .content(toJson(dcrRegistration(List.of(redirectUri),
+                                                                                           List.of(AuthorizationGrantType.AUTHORIZATION_CODE.getValue(),
+                                                                                                   AuthorizationGrantType.REFRESH_TOKEN.getValue(),
+                                                                                                   TOKEN_EXCHANGE_GRANT)))))
+                                .andExpect(status().isCreated())
+                                .andExpect(jsonPath(GRANT_TYPES_PATH, hasItem(AuthorizationGrantType.REFRESH_TOKEN.getValue())))
+                                .andExpect(jsonPath(GRANT_TYPES_PATH, not(hasItem(TOKEN_EXCHANGE_GRANT))))
+                                .andReturn();
+    RegisteredClient client = oAuthClientService.getClient(objectMapper.readTree(registration.getResponse().getContentAsString())
+                                                                       .path(CLIENT_ID_PARAM)
+                                                                       .asString(),
+                                                           true);
+
+    String refreshToken = issueRefreshTokenWithTheCodeFlow(client, redirectUri);
+
+    mvc.perform(post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                                    .param(GRANT_TYPE_PARAM, AuthorizationGrantType.REFRESH_TOKEN.getValue())
+                                    .param(CLIENT_ID_PARAM, client.getClientId())
+                                    .param(REFRESH_TOKEN_PATH, refreshToken))
+       .andExpect(status().isOk())
+       .andExpect(jsonPath(ACCESS_TOKEN_PATH).exists())
+       .andExpect(jsonPath(TOKEN_TYPE_PATH).value(BEARER_VALUE));
+  }
+
+  @Test
+  @DisplayName("The server metadata does not list the token-exchange grant")
+  void metadataDoesNotListTheTokenExchangeGrant() throws Exception {
+    for (String endpoint : List.of(AS_METADATA_ENDPOINT, OIDC_METADATA_ENDPOINT)) {
+      mvc.perform(get(endpoint))
+         .andExpect(status().isOk())
+         .andExpect(jsonPath("$.grant_types_supported", hasItem(AuthorizationGrantType.REFRESH_TOKEN.getValue())))
+         .andExpect(jsonPath("$.grant_types_supported", not(hasItem(TOKEN_EXCHANGE_GRANT))));
+    }
   }
 
   @Test
@@ -1568,6 +1783,95 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
       }
     }
     return -1;
+  }
+
+  private MockHttpServletRequestBuilder tokenExchangeRequest(String subjectToken) {
+    return post(TOKEN_ENDPOINT).contentType(APPLICATION_FORM_URLENCODED_VALUE)
+                               .param(GRANT_TYPE_PARAM, TOKEN_EXCHANGE_GRANT)
+                               .param(OAuth2ParameterNames.SUBJECT_TOKEN, subjectToken)
+                               .param(OAuth2ParameterNames.SUBJECT_TOKEN_TYPE, SUBJECT_TOKEN_TYPE_VALUE);
+  }
+
+  private String clientAssertion(String clientId, RSAKey key) throws Exception { // NOSONAR
+    Instant now = Instant.now();
+    SignedJWT assertion = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(),
+                                        new JWTClaimsSet.Builder().issuer(clientId)
+                                                                  .subject(clientId)
+                                                                  .audience(issuerUrl())
+                                                                  .issueTime(Date.from(now))
+                                                                  .expirationTime(Date.from(now.plusSeconds(60)))
+                                                                  .jwtID(UUID.randomUUID().toString())
+                                                                  .build());
+    assertion.sign(new RSASSASigner(key));
+    return assertion.serialize();
+  }
+
+  /**
+   * The self-registration rate limit counts the registrations of the singleton
+   * across every test sharing the Spring context
+   */
+  private void resetSelfRegistrationRate() {
+    OAuthClientService clientServiceTarget = AopTestUtils.getTargetObject(oAuthClientService);
+    ReflectionTestUtils.setField(clientServiceTarget, "lastRegisterCountInstant", null);
+  }
+
+  /**
+   * Resolves the host of the CIMD documents to the loopback address, and
+   * nothing else
+   *
+   * @return the resolver
+   */
+  private static HostResolver cimdHostResolver() {
+    return host -> {
+      if (!CIMD_HOST.equals(host)) {
+        throw new UnknownHostException(host);
+      }
+      return new InetAddress[] { InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }) };
+    };
+  }
+
+  /**
+   * Serves documents over HTTP on the loopback address
+   */
+  private static final class StubServer implements AutoCloseable {
+
+    private final HttpServer                server;
+
+    private final Map<String, String>       documents = new ConcurrentHashMap<>();
+
+    StubServer() throws IOException {
+      server = HttpServer.create(new InetSocketAddress(InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }), 0), 0);
+      server.createContext("/", exchange -> {
+        String document = documents.get(exchange.getRequestURI().getPath());
+        try (exchange) {
+          if (document == null) {
+            exchange.sendResponseHeaders(404, -1);
+          } else {
+            byte[] bytes = document.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add(CONTENT_TYPE, APPLICATION_JSON.toString());
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+              output.write(bytes);
+            }
+          }
+        }
+      });
+      server.start();
+    }
+
+    int port() {
+      return server.getAddress().getPort();
+    }
+
+    void serve(String path, String document) {
+      documents.put(path, document);
+    }
+
+    @Override
+    public void close() {
+      server.stop(0);
+    }
+
   }
 
   private RequestPostProcessor oauthUser() {

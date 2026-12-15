@@ -44,12 +44,15 @@ import org.springframework.security.config.annotation.web.configuration.EnableWe
 import org.springframework.security.config.annotation.web.configurers.CsrfConfigurer;
 import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OAuth2AuthorizationEndpointConfigurer;
 import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OAuth2AuthorizationServerConfigurer;
+import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OAuth2TokenEndpointConfigurer;
 import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OidcClientRegistrationEndpointConfigurer;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2Token;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationServerMetadata;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2TokenExchangeAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.oidc.OidcProviderConfiguration;
 import org.springframework.security.oauth2.server.authorization.oidc.authentication.OidcClientRegistrationAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings;
@@ -57,6 +60,7 @@ import org.springframework.security.oauth2.server.authorization.token.Delegating
 import org.springframework.security.oauth2.server.authorization.token.JwtGenerator;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2AccessTokenGenerator;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenGenerator;
+import org.springframework.security.oauth2.server.authorization.web.authentication.OAuth2TokenExchangeAuthenticationConverter;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.WebAttributes;
@@ -146,6 +150,7 @@ public class OAuthSecurityConfiguration {
                .with(authorizationServer,
                      a -> a.tokenGenerator(tokenGenerator)
                            .authorizationEndpoint(e -> customizeAuthorizationEndpoint(e, oAuthAuthorizationRequestConverter))
+                           .tokenEndpoint(this::customizeTokenEndpoint)
                            .authorizationServerMetadataEndpoint(oauth -> oauth.authorizationServerMetadataCustomizer(c -> customizeMetadata(c,
                                                                                                                                             oAuthSettingService)))
                            .clientAuthentication(oauth -> oauth.authenticationConverters(converters -> converters.add(0,
@@ -304,6 +309,7 @@ public class OAuthSecurityConfiguration {
     return metadataBuilder.clientRegistrationEndpoint(oAuthSettingService.getIssuerUrl()
                                                                          .concat(REGISTER_URL))
                           .tokenEndpointAuthenticationMethod(ClientAuthenticationMethod.NONE.getValue())
+                          .grantTypes(grantTypes -> grantTypes.remove(AuthorizationGrantType.TOKEN_EXCHANGE.getValue()))
                           .tokenIntrospectionEndpointAuthenticationMethods(m -> {
                             m.clear();
                             m.add(ClientAuthenticationMethod.CLIENT_SECRET_BASIC.getValue());
@@ -318,6 +324,7 @@ public class OAuthSecurityConfiguration {
     return metadataBuilder.clientRegistrationEndpoint(oAuthSettingService.getIssuerUrl()
                                                                          .concat(REGISTER_URL))
                           .tokenEndpointAuthenticationMethod(ClientAuthenticationMethod.NONE.getValue())
+                          .grantTypes(grantTypes -> grantTypes.remove(AuthorizationGrantType.TOKEN_EXCHANGE.getValue()))
                           .tokenIntrospectionEndpointAuthenticationMethods(m -> {
                             m.clear();
                             m.add(ClientAuthenticationMethod.CLIENT_SECRET_BASIC.getValue());
@@ -325,6 +332,20 @@ public class OAuthSecurityConfiguration {
                           .scopes(scopes -> customizeMetadataScopes(oAuthSettingService, scopes))
                           // CIMD Custom support
                           .claim("client_id_metadata_document_supported", true);
+  }
+
+  /**
+   * A client cannot use the token-exchange grant: the token endpoint
+   * has no converter and no provider for it, so a request for it is answered
+   * as an unsupported grant type. The converters and providers of the other
+   * grants are kept.
+   *
+   * @param tokenEndpoint the configuration of the token endpoint
+   * @return the configuration of the token endpoint
+   */
+  private OAuth2TokenEndpointConfigurer customizeTokenEndpoint(OAuth2TokenEndpointConfigurer tokenEndpoint) {
+    return tokenEndpoint.accessTokenRequestConverters(c -> c.removeIf(OAuth2TokenExchangeAuthenticationConverter.class::isInstance))
+                        .authenticationProviders(p -> p.removeIf(OAuth2TokenExchangeAuthenticationProvider.class::isInstance));
   }
 
   private OAuth2AuthorizationEndpointConfigurer customizeAuthorizationEndpoint(OAuth2AuthorizationEndpointConfigurer authorizationEndpoint,
