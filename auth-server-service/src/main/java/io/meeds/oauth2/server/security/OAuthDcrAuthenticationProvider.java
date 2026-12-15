@@ -61,7 +61,7 @@ import lombok.SneakyThrows;
 /**
  * A Public Oauth clients Registration Handlers which will auto-register allowed
  * redirect URI(s) domain names. A client cannot use the token-exchange
- * grant: a registration that lists it is accepted without it.
+ * grant: a registration that lists it is handled as if it did not.
  */
 public class OAuthDcrAuthenticationProvider implements AuthenticationProvider {
 

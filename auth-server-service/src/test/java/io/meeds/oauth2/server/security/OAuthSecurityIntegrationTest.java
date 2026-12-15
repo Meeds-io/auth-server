@@ -42,6 +42,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -903,6 +904,45 @@ class OAuthSecurityIntegrationTest extends OAuthServiceIntegrationTestSupport {
        .andExpect(status().isOk())
        .andExpect(jsonPath(ACCESS_TOKEN_PATH).exists())
        .andExpect(jsonPath(TOKEN_TYPE_PATH).value(BEARER_VALUE));
+  }
+
+  @Test
+  @DisplayName("A DCR registration that lists only the token-exchange grant, with the code response type or none, is accepted with the authorization code grant")
+  void dcrRegistrationListingOnlyTokenExchangeIsAcceptedWithTheAuthorizationCodeGrant() throws Exception {
+    for (boolean listResponseTypes : List.of(true, false)) {
+      resetSelfRegistrationRate();
+      Map<String, Object> request = dcrRegistration(List.of(CLIENT_ORIGIN + "/callback/exchange-only-" + UUID.randomUUID()),
+                                                    List.of(TOKEN_EXCHANGE_GRANT));
+      if (!listResponseTypes) {
+        request.remove(RESPONSE_TYPES_PARAM);
+      }
+
+      MvcResult registration = mvc.perform(post(REGISTER_URL).contentType(APPLICATION_JSON)
+                                                             .content(toJson(request)))
+                                  .andExpect(status().isCreated())
+                                  .andExpect(jsonPath(GRANT_TYPES_PATH, hasItem(AuthorizationGrantType.AUTHORIZATION_CODE.getValue())))
+                                  .andExpect(jsonPath(GRANT_TYPES_PATH, not(hasItem(TOKEN_EXCHANGE_GRANT))))
+                                  .andReturn();
+      String clientId = objectMapper.readTree(registration.getResponse().getContentAsString()).path(CLIENT_ID_PARAM).asString();
+      assertThat(oAuthClientService.getClient(clientId, true).getAuthorizationGrantTypes()).contains(AuthorizationGrantType.AUTHORIZATION_CODE)
+                                                                                           .doesNotContain(AuthorizationGrantType.TOKEN_EXCHANGE);
+    }
+  }
+
+  @Test
+  @DisplayName("A DCR registration that asks for neither the authorization code grant nor the code response type is refused with the same answer, whether or not it lists the token-exchange grant")
+  void dcrRegistrationWithoutTheAuthorizationCodeGrantIsRefusedTheSameWay() throws Exception {
+    for (String grant : List.of(TOKEN_EXCHANGE_GRANT, AuthorizationGrantType.REFRESH_TOKEN.getValue())) {
+      resetSelfRegistrationRate();
+      Map<String, Object> request = dcrRegistration(List.of(CLIENT_ORIGIN + "/callback/no-code-" + UUID.randomUUID()),
+                                                    List.of(grant));
+      request.put(RESPONSE_TYPES_PARAM, List.of("token"));
+
+      mvc.perform(post(REGISTER_URL).contentType(APPLICATION_JSON)
+                                    .content(toJson(request)))
+         .andExpect(status().isUnauthorized())
+         .andExpect(content().string("{\"error\":\"%s\"}".formatted(INVALID_TOKEN_ERROR)));
+    }
   }
 
   @Test

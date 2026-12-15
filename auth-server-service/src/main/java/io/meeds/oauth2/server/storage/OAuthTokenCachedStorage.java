@@ -115,16 +115,6 @@ public class OAuthTokenCachedStorage {
     }
   }
 
-  /**
-   * @param authorization the authorization to save
-   * @return true when the authorization was read from the store, or carries a
-   *         refresh token, which a new authorization never does
-   */
-  private static boolean isOfAStoredAuthorization(OAuth2Authorization authorization) {
-    return authorization.getRefreshToken() != null
-           || authorization.getAttribute(STORED_AUTHORIZATION_MARK) != null;
-  }
-
   @CacheEvict(cacheNames = CACHE_NAME, allEntries = true)
   public void remove(OAuth2Authorization authorization) {
     OAuth2Authorization existingOAuth2Authorization = findById(authorization.getId());
@@ -210,5 +200,15 @@ public class OAuthTokenCachedStorage {
       hmacKey = codecInitializer.getCodec().encode("platform-based-key-to-hash-v1");
     }
     return hmacKey;
+  }
+
+  /**
+   * @param authorization the authorization to save
+   * @return true when the authorization was read from the store, or carries a
+   *         refresh token, which a new authorization never does
+   */
+  private static boolean isOfAStoredAuthorization(OAuth2Authorization authorization) {
+    return authorization.getRefreshToken() != null
+           || authorization.getAttribute(STORED_AUTHORIZATION_MARK) != null;
   }
 }
