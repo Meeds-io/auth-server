@@ -40,6 +40,7 @@ import org.springframework.security.authentication.AuthenticationServiceExceptio
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient.Builder;
@@ -59,7 +60,8 @@ import lombok.SneakyThrows;
 
 /**
  * A Public Oauth clients Registration Handlers which will auto-register allowed
- * redirect URI(s) domain names
+ * redirect URI(s) domain names. A client cannot use the token-exchange
+ * grant: a registration that lists it is handled as if it did not.
  */
 public class OAuthDcrAuthenticationProvider implements AuthenticationProvider {
 
@@ -129,7 +131,8 @@ public class OAuthDcrAuthenticationProvider implements AuthenticationProvider {
       throw new IllegalArgumentException("Client is mandatory");
     }
     Builder clientBuilder = RegisteredClient.from(client)
-                                            .id(client.getClientId());
+                                            .id(client.getClientId())
+                                            .authorizationGrantTypes(grantTypes -> grantTypes.remove(AuthorizationGrantType.TOKEN_EXCHANGE));
     if (ClientAuthenticationMethod.NONE.getValue().equals(oidcClientRegistration.getTokenEndpointAuthenticationMethod())) {
       clientBuilder.clientSecret(null);
       clientBuilder.clientAuthenticationMethod(ClientAuthenticationMethod.NONE);

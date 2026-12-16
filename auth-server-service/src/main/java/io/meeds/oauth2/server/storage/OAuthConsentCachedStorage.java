@@ -53,7 +53,24 @@ public class OAuthConsentCachedStorage {
   @Autowired
   private ListenerService    listenerService;
 
-  @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}")
+  /**
+   * Finds the consent of an account for a client, from the cache or else from
+   * the store. The cache loads a missing entry once per key and drops a load
+   * that a clear of the cache overtook ({@code sync}): a load that read the
+   * consent before it was deleted, and ends after the deletion cleared the
+   * cache, does not put it back in the cache of this node. The cache keeps no
+   * entry for a consent that does not exist.
+   * <p>
+   * This is not absolute: a load already past its check when the cache is
+   * cleared still writes its value, and so does a load that reads the row after
+   * the clear when the deletion commits later; the cache's time to live bounds
+   * both.
+   *
+   * @param clientId identifier of the client
+   * @param username login of the account
+   * @return the {@link OAuth2AuthorizationConsent}, null when none exists
+   */
+  @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}", sync = true)
   public OAuth2AuthorizationConsent findById(String clientId, String username) {
     clientId = getClientId(clientId);
     return dao.findByPrincipalNameAndRegisteredClientId(username, clientId)
