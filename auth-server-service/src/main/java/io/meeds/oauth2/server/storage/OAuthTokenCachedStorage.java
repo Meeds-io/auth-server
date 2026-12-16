@@ -19,7 +19,6 @@
 package io.meeds.oauth2.server.storage;
 
 import static io.meeds.oauth2.server.util.EntityMapper.STORED_AUTHORIZATION_MARK;
-import static io.meeds.oauth2.server.util.EntityMapper.hashToken;
 import static io.meeds.oauth2.server.util.EntityMapper.toEntity;
 import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_CREATED;
 import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_DELETED;
@@ -148,44 +147,42 @@ public class OAuthTokenCachedStorage {
   }
 
   /**
-   * Finds an authorization by one of its tokens, from the cache or else from
-   * the store. As {@link #findById(String)}, the cache loads a missing entry
-   * once per key and drops a load that a clear of the cache overtook
-   * ({@code sync}): a deleted authorization is not put back in the cache of
-   * this node by a lookup that overlapped its deletion.
+   * Finds an authorization by the hash of one of its tokens, from the cache or
+   * else from the store. As {@link #findById(String)}, the cache loads a
+   * missing entry once per key and drops a load that a clear of the cache
+   * overtook ({@code sync}): a deleted authorization is not put back in the
+   * cache of this node by a lookup that overlapped its deletion, within the
+   * limits {@link #findById(String)} states. The key of the entry is the hash
+   * of the token and its type, never the value of the token.
    *
-   * @param token value of the token, null for none
+   * @param tokenHash hash of the value of the token, as
+   *          {@link EntityMapper#hashToken(String, String)} computes it with
+   *          {@link #getHmacKey()}; a null hash finds nothing and reads
+   *          nothing, since the store would read it as {@code IS NULL}
    * @param tokenType type of the token, null to search every kind of token
    * @return the {@link OAuth2Authorization}, null when none exists
    */
   @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}", sync = true)
-  @SneakyThrows
-  public OAuth2Authorization findByToken(String token, OAuth2TokenType tokenType) {
-    if (token == null) {
+  public OAuth2Authorization findByTokenHash(String tokenHash, OAuth2TokenType tokenType) {
+    if (tokenHash == null) {
       return null;
+    } else if (tokenType == null) {
+      return dao.findByTokenHash(tokenHash)
+                .map(EntityMapper::toObject)
+                .orElse(null);
     } else {
-      // Encryption can be randomized, thus use deterministic Hash for lookup
-      // with a fixed secret HMAC key switch platform (Codec Initialize Key encrypted
-      // constant)
-      String tokenHash = hashToken(token, getHmacKey());
-      if (tokenType == null) {
-        return dao.findByTokenHash(tokenHash)
-                  .map(EntityMapper::toObject)
-                  .orElse(null);
-      } else {
-        Optional<OAuthTokenEntity> entityOptional = switch (tokenType.getValue()) {
-        case OAuth2ParameterNames.STATE -> dao.findByStateHash(tokenHash);
-        case OAuth2ParameterNames.CODE -> dao.findByAuthorizationCodeHash(tokenHash);
-        case OAuth2ParameterNames.ACCESS_TOKEN -> dao.findByAccessTokenHash(tokenHash);
-        case OAuth2ParameterNames.REFRESH_TOKEN -> dao.findByRefreshTokenHash(tokenHash);
-        case OidcParameterNames.ID_TOKEN -> dao.findByOidcIdTokenHash(tokenHash);
-        case OAuth2ParameterNames.USER_CODE -> dao.findByUserCodeHash(tokenHash);
-        case OAuth2ParameterNames.DEVICE_CODE -> dao.findByDeviceCodeHash(tokenHash);
-        default -> Optional.empty();
-        };
-        return entityOptional.map(EntityMapper::toObject)
-                             .orElse(null);
-      }
+      Optional<OAuthTokenEntity> entityOptional = switch (tokenType.getValue()) {
+      case OAuth2ParameterNames.STATE -> dao.findByStateHash(tokenHash);
+      case OAuth2ParameterNames.CODE -> dao.findByAuthorizationCodeHash(tokenHash);
+      case OAuth2ParameterNames.ACCESS_TOKEN -> dao.findByAccessTokenHash(tokenHash);
+      case OAuth2ParameterNames.REFRESH_TOKEN -> dao.findByRefreshTokenHash(tokenHash);
+      case OidcParameterNames.ID_TOKEN -> dao.findByOidcIdTokenHash(tokenHash);
+      case OAuth2ParameterNames.USER_CODE -> dao.findByUserCodeHash(tokenHash);
+      case OAuth2ParameterNames.DEVICE_CODE -> dao.findByDeviceCodeHash(tokenHash);
+      default -> Optional.empty();
+      };
+      return entityOptional.map(EntityMapper::toObject)
+                           .orElse(null);
     }
   }
 
