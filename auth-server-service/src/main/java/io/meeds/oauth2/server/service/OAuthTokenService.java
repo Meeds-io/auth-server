@@ -40,6 +40,10 @@ public class OAuthTokenService {
   @Autowired
   private OAuthTokenStorage storage;
 
+  /** The organization store's rule on the case of a login. */
+  @Autowired
+  private OAuthLoginCaseRule loginCaseRule;
+
   public void remove(OAuth2Authorization authorization) {
     storage.remove(authorization);
   }
@@ -56,31 +60,52 @@ public class OAuthTokenService {
     return storage.findByUserAndClientId(username, clientId);
   }
 
+  /**
+   * @param username the login of the account
+   * @return the tokens whose principal name is the login, matched ignoring case
+   *         when the organization store matches logins in any case, and with the
+   *         database's own comparison otherwise
+   */
   public List<OAuthAccessToken> getTokensByUser(String username) {
-    return storage.findByUser(username);
+    return storage.findByUser(username, loginCaseRule.isLoginMatchedInAnyCase());
   }
 
   public List<OAuthAccessToken> getTokensByClient(String clientId) {
     return storage.findByClientId(clientId);
   }
 
+  /**
+   * Deletes the authorizations of an account for a client, those whose
+   * principal name is the login, matched as {@link #deleteTokensByUser(String)}
+   * does.
+   *
+   * @param username the login of the account
+   * @param clientId the identifier of the client
+   */
   public void deleteTokensByUserAndClient(String username, String clientId) {
-    storage.deleteByUserAndClientId(username, clientId);
+    storage.deleteByUserAndClientId(username, clientId, loginCaseRule.isLoginMatchedInAnyCase());
   }
 
   public void deleteTokensByClient(String clientId) {
     storage.deleteByClientId(clientId);
   }
 
+  /**
+   * Deletes the authorizations of an account, those whose principal name is the
+   * login: it is matched ignoring case when the organization store matches
+   * logins in any case, and with the database's own comparison otherwise.
+   *
+   * @param username the login of the account
+   */
   public void deleteTokensByUser(String username) {
-    storage.deleteByUser(username);
+    storage.deleteByUser(username, loginCaseRule.isLoginMatchedInAnyCase());
   }
 
   public void deleteTokenById(String tokenId, String username) throws IllegalAccessException, ObjectNotFoundException {
     OAuth2Authorization token = storage.findById(tokenId);
     if (token == null) {
       throw new ObjectNotFoundException("Token with Id %s doesn't exists".formatted(tokenId));
-    } else if (!token.getPrincipalName().equals(username)
+    } else if (!isOwner(token, username)
                && !userAcl.isAdministrator(userAcl.getUserIdentity(username))) {
       throw new IllegalAccessException("Token with Id %s isn't managed by user");
     }
@@ -89,6 +114,18 @@ public class OAuthTokenService {
 
   public int cleanExpiredTokens() {
     return storage.cleanExpiredTokens();
+  }
+
+  /**
+   * @param token the token
+   * @param username the login of the user
+   * @return true when the principal name of the token is the login, compared
+   *         ignoring case when the organization store matches logins in any
+   *         case, and exactly otherwise
+   */
+  private boolean isOwner(OAuth2Authorization token, String username) {
+    return loginCaseRule.isLoginMatchedInAnyCase() ? token.getPrincipalName().equalsIgnoreCase(username)
+                                                   : token.getPrincipalName().equals(username);
   }
 
 }

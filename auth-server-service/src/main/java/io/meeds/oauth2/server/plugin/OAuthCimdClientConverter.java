@@ -72,11 +72,13 @@ public class OAuthCimdClientConverter {
       Collections.addAll(metadataScopes, metadata.scope().trim().split("\\s+"));
     }
     // The JWT Bearer grant is never given to a self-registered client
-    // (OAuthClientService#register): a CIMD document listing it is registered
+    // (OAuthClientService#register) and a client cannot use the
+    // token-exchange grant: a CIMD document listing either is registered
     // without it, since the client has no registration response to learn it from
     List<String> metadataGrantTypes = metadata.grantTypes()
                                               .stream()
-                                              .filter(g -> !AuthorizationGrantType.JWT_BEARER.getValue().equals(g))
+                                              .filter(g -> !AuthorizationGrantType.JWT_BEARER.getValue().equals(g)
+                                                           && !AuthorizationGrantType.TOKEN_EXCHANGE.getValue().equals(g))
                                               .toList();
 
     ClientSettings clientSettings = clientSettingsBuilder.build();

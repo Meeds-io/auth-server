@@ -22,6 +22,8 @@ import java.util.List;
 import java.util.Optional;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import io.meeds.oauth2.server.entity.OAuthConsentEntity;
 
@@ -32,5 +34,41 @@ public interface OAuthConsentDao extends JpaRepository<OAuthConsentEntity, Long>
   List<OAuthConsentEntity> findByRegisteredClientId(String clientId);
 
   List<OAuthConsentEntity> findByPrincipalName(String username);
+
+  /**
+   * The principal-name index does not serve this query: it runs only when the
+   * consents of a user are listed and when the authorizations of an account are
+   * deleted.
+   *
+   * @param username a login
+   * @return the consents whose principal name is that login, ignoring case
+   */
+  @Query("""
+      SELECT c FROM OAuthConsent c
+      WHERE LOWER(c.principalName) = LOWER(:username)
+      """)
+  List<OAuthConsentEntity> findByPrincipalNameIgnoreCase(
+                                                         @Param("username")
+                                                         String username);
+
+  /**
+   * The principal-name index does not serve this query: it runs only when the
+   * authorizations of an account for a client are deleted.
+   *
+   * @param username a login
+   * @param clientId the identifier of the registered client
+   * @return the consents for that client whose principal name is that login,
+   *         ignoring case
+   */
+  @Query("""
+      SELECT c FROM OAuthConsent c
+      WHERE LOWER(c.principalName) = LOWER(:username)
+      AND c.registeredClientId = :clientId
+      """)
+  List<OAuthConsentEntity> findByPrincipalNameIgnoreCaseAndRegisteredClientId(
+                                                                              @Param("username")
+                                                                              String username,
+                                                                              @Param("clientId")
+                                                                              String clientId);
 
 }

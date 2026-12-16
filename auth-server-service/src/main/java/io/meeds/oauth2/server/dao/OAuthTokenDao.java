@@ -23,8 +23,10 @@ import java.util.List;
 import java.util.Optional;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import io.meeds.oauth2.server.entity.OAuthTokenEntity;
 
@@ -68,7 +70,59 @@ public interface OAuthTokenDao extends JpaRepository<OAuthTokenEntity, String> {
 
   List<OAuthTokenEntity> findByAccessTokenValueNotNullAndPrincipalName(String username);
 
+  /**
+   * The principal-name index does not serve this query: it runs only when a
+   * user lists their tokens.
+   *
+   * @param username a login
+   * @return the authorizations with an access token whose principal name is that
+   *         login, ignoring case
+   */
+  @Query("""
+      SELECT t FROM OAuthToken t
+      WHERE t.accessTokenValue IS NOT NULL
+      AND LOWER(t.principalName) = LOWER(:username)
+      """)
+  List<OAuthTokenEntity> findByAccessTokenValueNotNullAndPrincipalNameIgnoreCase(
+                                                                                 @Param("username")
+                                                                                 String username);
+
   List<OAuthTokenEntity> findByPrincipalName(String username);
+
+  /**
+   * The principal-name index does not serve this query: it runs only when the
+   * authorizations of an account are deleted.
+   *
+   * @param username a login
+   * @return the authorizations whose principal name is that login, ignoring case
+   */
+  @Query("""
+      SELECT t FROM OAuthToken t
+      WHERE LOWER(t.principalName) = LOWER(:username)
+      """)
+  List<OAuthTokenEntity> findByPrincipalNameIgnoreCase(
+                                                       @Param("username")
+                                                       String username);
+
+  /**
+   * The principal-name index does not serve this query: it runs only when the
+   * authorizations of an account for a client are deleted.
+   *
+   * @param username a login
+   * @param clientId the identifier of the registered client
+   * @return the authorizations of that client whose principal name is that
+   *         login, ignoring case
+   */
+  @Query("""
+      SELECT t FROM OAuthToken t
+      WHERE LOWER(t.principalName) = LOWER(:username)
+      AND t.registeredClientId = :clientId
+      """)
+  List<OAuthTokenEntity> findByPrincipalNameIgnoreCaseAndRegisteredClientId(
+                                                                            @Param("username")
+                                                                            String username,
+                                                                            @Param("clientId")
+                                                                            String clientId);
 
   @Query("""
       SELECT t from OAuthToken t
@@ -82,5 +136,64 @@ public interface OAuthTokenDao extends JpaRepository<OAuthTokenEntity, String> {
   List<OAuthTokenEntity> findExpiredTokens(
                                            @Param("dateNow")
                                            Instant now);
+
+  /**
+   * Updates the row of an authorization, in one statement and one
+   * transaction, and only if the row exists. Every column of the entity is
+   * written, as a save of the entity does, the columns left empty included.
+   *
+   * @param entity the authorization to write, which {@code id} designates
+   * @return the number of rows updated: 1, or 0 when there is no such row
+   */
+  @Transactional
+  @Modifying
+  @Query("""
+      UPDATE OAuthToken t SET
+      t.registeredClientId = :#{#entity.registeredClientId},
+      t.principalName = :#{#entity.principalName},
+      t.authorizationGrantType = :#{#entity.authorizationGrantType},
+      t.authorizedScopes = :#{#entity.authorizedScopes},
+      t.attributes = :#{#entity.attributes},
+      t.state = :#{#entity.state},
+      t.stateHash = :#{#entity.stateHash},
+      t.authorizationCodeValue = :#{#entity.authorizationCodeValue},
+      t.authorizationCodeHash = :#{#entity.authorizationCodeHash},
+      t.authorizationCodeIssuedAt = :#{#entity.authorizationCodeIssuedAt},
+      t.authorizationCodeExpiresAt = :#{#entity.authorizationCodeExpiresAt},
+      t.authorizationCodeMetadata = :#{#entity.authorizationCodeMetadata},
+      t.accessTokenValue = :#{#entity.accessTokenValue},
+      t.accessTokenHash = :#{#entity.accessTokenHash},
+      t.accessTokenIssuedAt = :#{#entity.accessTokenIssuedAt},
+      t.accessTokenExpiresAt = :#{#entity.accessTokenExpiresAt},
+      t.accessTokenType = :#{#entity.accessTokenType},
+      t.accessTokenScopes = :#{#entity.accessTokenScopes},
+      t.accessTokenMetadata = :#{#entity.accessTokenMetadata},
+      t.accessTokenClaims = :#{#entity.accessTokenClaims},
+      t.refreshTokenValue = :#{#entity.refreshTokenValue},
+      t.refreshTokenHash = :#{#entity.refreshTokenHash},
+      t.refreshTokenIssuedAt = :#{#entity.refreshTokenIssuedAt},
+      t.refreshTokenExpiresAt = :#{#entity.refreshTokenExpiresAt},
+      t.refreshTokenMetadata = :#{#entity.refreshTokenMetadata},
+      t.oidcIdTokenValue = :#{#entity.oidcIdTokenValue},
+      t.oidcIdTokenHash = :#{#entity.oidcIdTokenHash},
+      t.oidcIdTokenIssuedAt = :#{#entity.oidcIdTokenIssuedAt},
+      t.oidcIdTokenExpiresAt = :#{#entity.oidcIdTokenExpiresAt},
+      t.oidcIdTokenMetadata = :#{#entity.oidcIdTokenMetadata},
+      t.oidcIdTokenClaims = :#{#entity.oidcIdTokenClaims},
+      t.userCodeValue = :#{#entity.userCodeValue},
+      t.userCodeHash = :#{#entity.userCodeHash},
+      t.userCodeIssuedAt = :#{#entity.userCodeIssuedAt},
+      t.userCodeExpiresAt = :#{#entity.userCodeExpiresAt},
+      t.userCodeMetadata = :#{#entity.userCodeMetadata},
+      t.deviceCodeValue = :#{#entity.deviceCodeValue},
+      t.deviceCodeHash = :#{#entity.deviceCodeHash},
+      t.deviceCodeIssuedAt = :#{#entity.deviceCodeIssuedAt},
+      t.deviceCodeExpiresAt = :#{#entity.deviceCodeExpiresAt},
+      t.deviceCodeMetadata = :#{#entity.deviceCodeMetadata}
+      WHERE t.id = :#{#entity.id}
+      """)
+  int updateExisting(
+                     @Param("entity")
+                     OAuthTokenEntity entity);
 
 }
