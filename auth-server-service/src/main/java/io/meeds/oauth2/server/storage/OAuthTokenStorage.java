@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.List;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
@@ -52,9 +53,24 @@ public class OAuthTokenStorage implements OAuth2AuthorizationService {
   @Autowired
   private ListenerService         listenerService;
 
+  /**
+   * Saves an authorization, see {@link OAuthTokenCachedStorage#save}. When the
+   * save is refused, the cache is cleared before the refusal is thrown: the
+   * refusal means the store does not hold the authorization, which a cached
+   * entry may still hold.
+   *
+   * @param authorization {@link OAuth2Authorization} to save
+   * @throws OAuth2AuthenticationException with the {@code invalid_grant} error
+   *           when the save is refused
+   */
   @Override
   public void save(OAuth2Authorization authorization) {
-    cachedStorage.save(authorization);
+    try {
+      cachedStorage.save(authorization);
+    } catch (OAuth2AuthenticationException e) {
+      cachedStorage.evictCache();
+      throw e;
+    }
   }
 
   @Override
@@ -88,11 +104,18 @@ public class OAuthTokenStorage implements OAuth2AuthorizationService {
               .toList();
   }
 
-  public List<OAuthAccessToken> findByUser(String username) {
-    return dao.findByAccessTokenValueNotNullAndPrincipalName(username)
-              .stream()
-              .map(EntityMapper::toSimplifiedObject)
-              .toList();
+  /**
+   * @param username the login whose tokens are listed
+   * @param ignoreCase true to match the principal name ignoring case, false to
+   *          use the database's own comparison
+   * @return the tokens of the login
+   */
+  public List<OAuthAccessToken> findByUser(String username, boolean ignoreCase) {
+    List<OAuthTokenEntity> entities = ignoreCase ? dao.findByAccessTokenValueNotNullAndPrincipalNameIgnoreCase(username)
+                                                 : dao.findByAccessTokenValueNotNullAndPrincipalName(username);
+    return entities.stream()
+                   .map(EntityMapper::toSimplifiedObject)
+                   .toList();
   }
 
   public List<OAuthAccessToken> findByClientId(String clientId) {
@@ -103,13 +126,20 @@ public class OAuthTokenStorage implements OAuth2AuthorizationService {
               .toList();
   }
 
-  public void deleteByUserAndClientId(String username, String clientId) {
+  /**
+   * @param username the login whose authorizations for the client are deleted
+   * @param clientId the identifier of the client
+   * @param ignoreCase true to match the principal name ignoring case, false to
+   *          use the database's own comparison
+   */
+  public void deleteByUserAndClientId(String username, String clientId, boolean ignoreCase) {
     try {
       clientId = getClientId(clientId);
-      dao.findByPrincipalNameAndRegisteredClientId(username, clientId)
-         .stream()
-         .map(EntityMapper::toObject)
-         .forEach(this::remove);
+      List<OAuthTokenEntity> entities = ignoreCase ? dao.findByPrincipalNameIgnoreCaseAndRegisteredClientId(username, clientId)
+                                                   : dao.findByPrincipalNameAndRegisteredClientId(username, clientId);
+      entities.stream()
+              .map(EntityMapper::toObject)
+              .forEach(this::remove);
     } finally {
       cachedStorage.evictCache();
     }
@@ -127,12 +157,18 @@ public class OAuthTokenStorage implements OAuth2AuthorizationService {
     }
   }
 
-  public void deleteByUser(String username) {
+  /**
+   * @param username the login whose authorizations are deleted
+   * @param ignoreCase true to match the principal name ignoring case, false to
+   *          use the database's own comparison
+   */
+  public void deleteByUser(String username, boolean ignoreCase) {
     try {
-      dao.findByPrincipalName(username)
-         .stream()
-         .map(EntityMapper::toObject)
-         .forEach(this::remove);
+      List<OAuthTokenEntity> entities = ignoreCase ? dao.findByPrincipalNameIgnoreCase(username)
+                                        : dao.findByPrincipalName(username);
+      entities.stream()
+              .map(EntityMapper::toObject)
+              .forEach(this::remove);
     } finally {
       cachedStorage.evictCache();
     }

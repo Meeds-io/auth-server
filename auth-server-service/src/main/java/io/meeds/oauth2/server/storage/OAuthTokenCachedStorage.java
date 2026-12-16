@@ -18,6 +18,7 @@
  */
 package io.meeds.oauth2.server.storage;
 
+import static io.meeds.oauth2.server.util.EntityMapper.STORED_AUTHORIZATION_MARK;
 import static io.meeds.oauth2.server.util.EntityMapper.hashToken;
 import static io.meeds.oauth2.server.util.EntityMapper.toEntity;
 import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_CREATED;
@@ -29,6 +30,9 @@ import java.util.Optional;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.endpoint.OAuth2ParameterNames;
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
@@ -62,21 +66,52 @@ public class OAuthTokenCachedStorage {
 
   private String             hmacKey;
 
+  /**
+   * Saves an authorization: inserts it when it is new, updates it otherwise.
+   * An authorization read from the store (a grant found it and adds its
+   * tokens) or that carries a refresh token is only ever updated, in one
+   * statement that writes nothing when the authorization does not exist: a new
+   * authorization (authorization request, client credentials, device
+   * authorization) is neither read from the store nor carries a refresh
+   * token. A deleted or revoked authorization of either kind is never written
+   * again: its save is refused.
+   *
+   * The cache is cleared once the save succeeded. A refused save throws before
+   * that, so it clears nothing here: {@link OAuthTokenStorage#save} clears it
+   * when the save is refused. The clear also drops the results of the loads of
+   * the finders that are in flight on this node (see {@link #findById(String)}).
+   *
+   * @param authorization {@link OAuth2Authorization} to save
+   * @throws OAuth2AuthenticationException with the {@code invalid_grant} error
+   *           when the authorization was read from the store or carries a
+   *           refresh token and does not exist
+   */
   @CacheEvict(cacheNames = CACHE_NAME, allEntries = true)
   public void save(OAuth2Authorization authorization) { // NOSONAR
     OAuthTokenEntity existingEntity = dao.findById(authorization.getId())
                                          .orElse(null);
     OAuthTokenEntity entityToSave = toEntity(authorization, getHmacKey());
-
-    OAuthTokenEntity savedEntity = dao.save(entityToSave);
-    if (existingEntity == null) {
-      listenerService.broadcast(TOKEN_CREATED,
-                                null,
-                                EntityMapper.toObject(savedEntity));
-    } else {
+    if (isOfAStoredAuthorization(authorization)) {
+      if (existingEntity == null || dao.updateExisting(entityToSave) != 1) {
+        log.debug("Refused to save the authorization {}, which does not exist", authorization.getId());
+        throw new OAuth2AuthenticationException(new OAuth2Error(OAuth2ErrorCodes.INVALID_GRANT,
+                                                                "The authorization is no longer valid",
+                                                                null));
+      }
       listenerService.broadcast(TOKEN_UPDATED,
                                 EntityMapper.toObject(existingEntity),
-                                EntityMapper.toObject(savedEntity));
+                                EntityMapper.toObject(entityToSave));
+    } else {
+      OAuthTokenEntity savedEntity = dao.save(entityToSave);
+      if (existingEntity == null) {
+        listenerService.broadcast(TOKEN_CREATED,
+                                  null,
+                                  EntityMapper.toObject(savedEntity));
+      } else {
+        listenerService.broadcast(TOKEN_UPDATED,
+                                  EntityMapper.toObject(existingEntity),
+                                  EntityMapper.toObject(savedEntity));
+      }
     }
   }
 
@@ -89,14 +124,41 @@ public class OAuthTokenCachedStorage {
     }
   }
 
-  @Cacheable(CACHE_NAME)
+  /**
+   * Finds an authorization by its identifier, from the cache or else from the
+   * store. The cache loads a missing entry once per key and drops a load that a
+   * clear of the cache overtook ({@code sync}): a load that read the
+   * authorization before it was deleted, and ends after the deletion cleared
+   * the cache, does not put it back in the cache of this node. The cache keeps
+   * no entry for an authorization that does not exist.
+   * <p>
+   * This is not absolute: a load already past its check when the cache is
+   * cleared still writes its value, and so does a load that reads the row after
+   * the clear when the deletion commits later; the cache's time to live bounds
+   * both.
+   *
+   * @param id identifier of the authorization
+   * @return the {@link OAuth2Authorization}, null when none exists
+   */
+  @Cacheable(cacheNames = CACHE_NAME, sync = true)
   public OAuth2Authorization findById(String id) {
     return dao.findById(id)
               .map(EntityMapper::toObject)
               .orElse(null);
   }
 
-  @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}")
+  /**
+   * Finds an authorization by one of its tokens, from the cache or else from
+   * the store. As {@link #findById(String)}, the cache loads a missing entry
+   * once per key and drops a load that a clear of the cache overtook
+   * ({@code sync}): a deleted authorization is not put back in the cache of
+   * this node by a lookup that overlapped its deletion.
+   *
+   * @param token value of the token, null for none
+   * @param tokenType type of the token, null to search every kind of token
+   * @return the {@link OAuth2Authorization}, null when none exists
+   */
+  @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}", sync = true)
   @SneakyThrows
   public OAuth2Authorization findByToken(String token, OAuth2TokenType tokenType) {
     if (token == null) {
@@ -138,5 +200,15 @@ public class OAuthTokenCachedStorage {
       hmacKey = codecInitializer.getCodec().encode("platform-based-key-to-hash-v1");
     }
     return hmacKey;
+  }
+
+  /**
+   * @param authorization the authorization to save
+   * @return true when the authorization was read from the store, or carries a
+   *         refresh token, which a new authorization never does
+   */
+  private static boolean isOfAStoredAuthorization(OAuth2Authorization authorization) {
+    return authorization.getRefreshToken() != null
+           || authorization.getAttribute(STORED_AUTHORIZATION_MARK) != null;
   }
 }
