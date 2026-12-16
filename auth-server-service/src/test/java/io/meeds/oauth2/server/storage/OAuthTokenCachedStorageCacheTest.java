@@ -264,6 +264,18 @@ class OAuthTokenCachedStorageCacheTest {
   }
 
   @Test
+  @DisplayName("A cached lookup without a hash finds nothing and reads the store for no token type")
+  void cachedLookupWithoutAHashFindsNothing() {
+    storedAuthorization();
+
+    assertThat(cachedStorage.findByTokenHash(null, OAuth2TokenType.ACCESS_TOKEN)).isNull();
+    assertThat(cachedStorage.findByTokenHash(null, null)).isNull();
+
+    verify(dao, never()).findByAccessTokenHash(nullable(String.class));
+    verify(dao, never()).findByTokenHash(nullable(String.class));
+  }
+
+  @Test
   @DisplayName("A lookup by identifier that read an authorization before its deletion does not cache it once the deletion cleared the cache")
   void lookupByIdInFlightDuringADeletionIsNotCached() throws Exception {
     OAuth2Authorization authorization = storedAuthorization();

@@ -157,14 +157,16 @@ public class OAuthTokenCachedStorage {
    *
    * @param tokenHash hash of the value of the token, as
    *          {@link EntityMapper#hashToken(String, String)} computes it with
-   *          {@link #getHmacKey()}, never null: the store reads a null hash as
-   *          {@code IS NULL}
+   *          {@link #getHmacKey()}; a null hash finds nothing and reads
+   *          nothing, since the store would read it as {@code IS NULL}
    * @param tokenType type of the token, null to search every kind of token
    * @return the {@link OAuth2Authorization}, null when none exists
    */
   @Cacheable(cacheNames = CACHE_NAME, key = "{#root.args[0], #root.args[1]}", sync = true)
   public OAuth2Authorization findByTokenHash(String tokenHash, OAuth2TokenType tokenType) {
-    if (tokenType == null) {
+    if (tokenHash == null) {
+      return null;
+    } else if (tokenType == null) {
       return dao.findByTokenHash(tokenHash)
                 .map(EntityMapper::toObject)
                 .orElse(null);
