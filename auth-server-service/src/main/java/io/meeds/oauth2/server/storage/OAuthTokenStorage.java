@@ -18,6 +18,7 @@
  */
 package io.meeds.oauth2.server.storage;
 
+import static io.meeds.oauth2.server.util.EntityMapper.hashToken;
 import static io.meeds.oauth2.server.util.OAuthEventType.TOKEN_USED;
 
 import java.time.Instant;
@@ -87,9 +88,22 @@ public class OAuthTokenStorage implements OAuth2AuthorizationService {
     return oAuth2Authorization;
   }
 
+  /**
+   * Finds an authorization by one of its tokens. The lookup goes through the
+   * cache by the hash of the token, which is deterministic (an encryption can be
+   * randomized) and computed with the platform's key.
+   *
+   * @param token value of the token, null for none
+   * @param tokenType type of the token, null to search every kind of token
+   * @return the {@link OAuth2Authorization}, null when none exists
+   */
   @Override
   public OAuth2Authorization findByToken(String token, OAuth2TokenType tokenType) {
-    OAuth2Authorization oAuth2Authorization = cachedStorage.findByToken(token, tokenType);
+    if (token == null) {
+      return null;
+    }
+    OAuth2Authorization oAuth2Authorization = cachedStorage.findByTokenHash(hashToken(token, cachedStorage.getHmacKey()),
+                                                                           tokenType);
     if (oAuth2Authorization != null) {
       listenerService.broadcast(TOKEN_USED, oAuth2Authorization, null);
     }
